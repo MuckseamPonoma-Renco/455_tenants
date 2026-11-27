@@ -9,7 +9,10 @@ if [[ ! -x "$PYTHON_BIN" ]]; then
 fi
 
 cd "$REPO_ROOT"
-if ! "$PYTHON_BIN" "$REPO_ROOT/scripts/sync_cloud_chat_export_inbox.py"; then
+cloud_status=0
+"$PYTHON_BIN" "$REPO_ROOT/scripts/sync_cloud_chat_export_inbox.py" || cloud_status=$?
+if (( cloud_status != 0 )); then
   echo "Cloud export recovery failed; continuing with the iCloud fallback." >&2
 fi
-exec "$PYTHON_BIN" "$REPO_ROOT/scripts/sync_chat_export_inbox.py" "$@"
+"$PYTHON_BIN" "$REPO_ROOT/scripts/sync_chat_export_inbox.py" "$@"
+exit "$cloud_status"

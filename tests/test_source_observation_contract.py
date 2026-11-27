@@ -46,6 +46,128 @@ def test_direct_named_ride_is_preserved_when_model_excludes_it():
     assert not facts.filing_condition(obs)
 
 
+@pytest.mark.parametrize(("text", "side"), [
+    ("North works", "North"),
+    ("The south lift works.", "South"),
+])
+def test_named_working_statement_can_be_published_without_filing(text, side):
+    obs = observation(text, asset=f"elevator_{side.lower()}", state="working_observation",
+                      public_summary=f"{side} elevator reported working.")
+    assert obs["review_status"] == "completed"
+    assert obs["publication"] == "allowed"
+    assert facts.label(obs) == f"{side} elevator: working observation"
+    assert not facts.filing_condition(obs)
+
+
+@pytest.mark.parametrize(("text", "side", "state"), [
+    ("North works?", "North", "working_observation"),
+    ("North works", "South", "working_observation"),
+    ("North works", "North", "restoration"),
+    ("North works at the store.", "North", "working_observation"),
+    ("North does not work.", "North", "working_observation"),
+])
+def test_named_working_statement_keeps_claim_within_the_evidence(text, side, state):
+    obs = observation(text, asset=f"elevator_{side.lower()}", state=state,
+                      public_summary=f"{side} elevator reported working.")
+    assert obs["review_status"] == "error"
+
+
+@pytest.mark.parametrize(("source", "target_time", "expected_time", "expected_label"), [
+    ("North works", 1707747745, "09:22 AM", "North elevator: working observation"),
+    ("I hear one moving", 1707746883, "09:08 AM", "Elevator: report (unconfirmed)"),
+])
+def test_reprocessing_export_replaces_legacy_nonissue_with_one_public_row(
+    client, monkeypatch, source, target_time, expected_time, expected_label
+):
+    from packages.incident import extractor
+    from packages.llm import classifier
+    from packages.queue import enqueue_process_export_message
+
+    monkeypatch.setenv("SOURCE_OBSERVATIONS_REQUIRED", "1")
+    monkeypatch.setattr(extractor, "LLM_MODE", "all")
+    monkeypatch.setattr(classifier, "llm_enabled", lambda: True)
+    chat = "Tenants WhatsApp"
+    context = "Has anyone seen the south lift working?"
+    with get_session() as session:
+        for mid, body, ts in [("question", context, 1707746595), ("answer", source, target_time)]:
+            session.add(RawMessage(message_id=mid, chat_name=chat, sender_hash=mid, text=body,
+                                   ts_epoch=ts, ts_iso=datetime.fromtimestamp(ts, timezone.utc).isoformat(),
+                                   source="zip_import"))
+        session.flush()
+        session.add(MessageDecision(message_id="answer", chosen_source="legacy_nonissue", is_issue=False))
+        session.commit()
+
+    def model_result(prompt, **kwargs):
+        assert source in prompt and context in prompt
+        return dict(is_issue=True, signal_type="report", category="elevator", asset="elevator_north",
+                    event_type="status_update", severity=1, confidence=95, title="North elevator working",
+                    summary="North elevator reported working.", refers_to_open_incident=False,
+                    close_incident=False, needs_review=False, observation=dict(include=True, category="elevator",
+                    asset="elevator_north", state="working_observation", time_scope="current", certainty="stated",
+                    source_quote=source, public_summary="North elevator reported working.", needs_review=False,
+                    context_message_ids=["unrelated-model-identifier" if source.startswith("I hear") else "question"]))
+
+    monkeypatch.setattr(classifier, "call_openai_json", model_result)
+    for _ in range(2):
+        enqueue_process_export_message("answer", sync_sheets=False)
+        with get_session() as session:
+            raw = {item.message_id: item for item in session.query(RawMessage).all()}
+            decision = session.get(MessageDecision, "answer")
+            assert decision.chosen_source == "source_observation"
+            assert json.loads(decision.llm_json)["review_status"] == "completed"
+            rows = sync._public_update_rows(session.query(Incident).all(), raw, {}, {chat.casefold()},
+                                            decision_map={"answer": decision})
+            assert [row[:4] for row in rows] == [
+                [f"2024-02-12 {expected_time}", expected_label, "Elevator", ""]
+            ]
+            if source.startswith("I hear"):
+                model = json.loads(decision.llm_json)
+                assert model["source_rule"]["provider_observation"]["context_message_ids"] == ["unrelated-model-identifier"]
+                interpreted = json.loads(decision.final_json)["observation"]
+                assert interpreted["context_message_ids"] == ["question"] and interpreted["asset"] is None
+                assert "passenger service were unconfirmed" in rows[0][6]
+            assert session.query(FilingJob).count() == session.query(ServiceRequestCase).count() == 0
+
+
+@pytest.mark.parametrize(("source","new_topic","anchor_age"), [
+    ("I hear a truck moving", "", 300),
+    ("I hear one moving", "The moving truck just arrived.", 300),
+    ("I hear one moving", "Is the washing machine running?", 300),
+    ("I hear one moving", "What about the parking gate?", 300),
+    ("I hear one moving", "A forklift arrived.", 300),
+    ("I hear one moving", "", 86400),
+    ("I hear one moving?", "", 300),
+    ("I hear one moving but it never stops at my floor", "", 300),
+])
+def test_audible_movement_requires_elevator_context(source, new_topic, anchor_age):
+    from packages.incident.elevator_movement import acoustic_context
+    rows = [{"target_metadata": {"epoch": 100000}},
+            {"message_id":"anchor", "text":"Was the south elevator working?", "ts_epoch":100000-anchor_age,
+             "source_sha256":facts.source_hash("Was the south elevator working?")}]
+    if new_topic:
+        rows.append({"message_id":"other_subject", "text":new_topic, "ts_epoch":99990,
+                     "source_sha256":facts.source_hash(new_topic)})
+    assert acoustic_context(source, rows) is None
+
+
+@pytest.mark.parametrize(("parent_text","parent_age","expected"), [
+    ("Is the south elevator working?", 300, "quoted"),
+    ("Did you hear the truck?", 90, None),
+    ("Did you hear the truck?", 3600, None),
+    ("Is the south elevator working?", 3600, None),
+    ("Is one working at least?", 90, None),
+])
+def test_audible_reply_uses_quoted_parent_before_incidental_conversation(parent_text, parent_age, expected):
+    from packages.incident.elevator_movement import acoustic_context
+    fresh = "Is the north elevator working?"
+    rows = [{"target_metadata":{"epoch":100000}},
+            {"message_id":"recent", "text":fresh, "ts_epoch":99990, "source_sha256":facts.source_hash(fresh)},
+            {"message_id":"quoted", "quoted_reply_parent":True, "text":parent_text,
+             "source_sha256":facts.source_hash(parent_text), "ts_epoch":100000-parent_age}]
+    anchor = acoustic_context("I hear one moving", rows)
+    assert (anchor["message_id"] if anchor else None) == expected
+
+
 @pytest.mark.parametrize('side,floor', [('North', '17'), ('South', '8')])
 def test_observed_floor_difficulty_is_retained_but_not_filed(side, floor):
     text = f"I haven’t caught the {side} elevator on {floor} in days. Does anyone know if it’s just not stopping there?"

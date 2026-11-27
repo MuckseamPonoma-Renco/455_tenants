@@ -4,6 +4,7 @@ import argparse
 import csv
 import datetime as dt
 import json
+import re
 import sys
 from collections import Counter
 from dataclasses import dataclass
@@ -122,7 +123,19 @@ def _safe_json(value: str | None) -> dict[str, Any]:
     return parsed if isinstance(parsed, dict) else {}
 
 
-def llm_review_details(decision: MessageDecision | None, *, text: str) -> tuple[str, str]:
+RESOLVED_REVIEWS = {"completed", "source_adjudicated", "not_applicable"}
+
+
+def protected_source_review(decision: MessageDecision | None) -> bool:
+    if decision is None:
+        return False
+    final = _safe_json(decision.final_json)
+    return (decision.chosen_source == "audited_source_observation" or "public_evidence_review" in final
+            or final.get("review_basis") == "approved_full_source_audit")
+
+
+def llm_review_details(decision: MessageDecision | None, *, text: str,
+                       raw: RawMessage | None = None) -> tuple[str, str]:
     if is_media_placeholder_text(text):
         return "not_applicable", ""
     if decision is None:
@@ -130,6 +143,21 @@ def llm_review_details(decision: MessageDecision | None, *, text: str) -> tuple[
 
     llm = _safe_json(decision.llm_json)
     final = _safe_json(decision.final_json)
+    if raw is not None and decision.chosen_source in {"audited_source_observation", "source_observation", "source_observation_pending"}:
+        from packages.incident import source_observation
+
+        observation = source_observation.from_decision(decision, raw) if raw.message_id == decision.message_id else None
+        if not observation or final.get("source_review_pending") or decision.chosen_source == "source_observation_pending":
+            return "failed", str(llm.get("review_error") or "invalid_source_observation")
+        if re.fullmatch(r"resp_[0-9a-f]{32,128}", str(observation.get("review_id") or "")):
+            return "completed", ""
+        if final.get("review_status") == "completed":
+            if final.get("review_basis") == "approved_full_source_audit":
+                return "source_adjudicated", ""
+            if (decision.chosen_source == "audited_source_observation" and final.get("historical_audit") is True
+                    and final.get("review_method") == "retained_source_and_chronology_audit"
+                    and parse_ts_to_epoch(final.get("reviewed_at")) is not None):
+                return "source_adjudicated", ""
     status = str(llm.get("review_status") or "").strip().casefold()
     error = str(llm.get("review_error") or "").strip()
     if str(decision.chosen_source or "").startswith("review") and final.get("review_status") == "completed":
@@ -150,8 +178,8 @@ def llm_review_details(decision: MessageDecision | None, *, text: str) -> tuple[
     return "missing", ""
 
 
-def _decision_row(decision: MessageDecision | None, *, text: str) -> dict[str, Any]:
-    review_status, review_error = llm_review_details(decision, text=text)
+def _decision_row(decision: MessageDecision | None, *, text: str, raw: RawMessage | None = None) -> dict[str, Any]:
+    review_status, review_error = llm_review_details(decision, text=text, raw=raw)
     if decision is None:
         return {
             "incident_id": "",
@@ -275,7 +303,7 @@ def _row_from_message(
     raw, match_method, alternate = _match_export_message(session, message)
     decision = session.get(MessageDecision, raw.message_id) if raw else None
     rules = classify_rules(message.text)
-    decision_fields = _decision_row(decision, text=message.text)
+    decision_fields = _decision_row(decision, text=message.text, raw=raw)
     reasons = _suspect_reasons(
         raw=raw,
         decision=decision,
@@ -340,6 +368,7 @@ def _write_summary(path: Path, *, summary: dict[str, Any], outputs: dict[str, Pa
         f"- Missing from DB: {summary['missing_db_messages']}",
         f"- Missing decisions: {summary['missing_decisions']}",
         f"- Completed model reviews: {summary['llm_review_completed']}",
+        f"- Completed source adjudications: {summary['source_reviews_adjudicated']}",
         f"- Missing model reviews: {summary['llm_review_missing']}",
         f"- Failed model reviews: {summary['llm_review_failed']}",
         f"- Review roster rows: {summary['review_roster_rows']}",
@@ -411,6 +440,7 @@ def run_audit(
     llm_review_missing = counters["llm_review:missing"]
     llm_review_failed = counters["llm_review:failed"]
     llm_review_not_applicable = counters["llm_review:not_applicable"]
+    source_reviews_adjudicated = counters["llm_review:source_adjudicated"]
     data_complete = counters["missing_db_messages"] == 0 and counters["missing_decisions"] == 0
     llm_review_complete = llm_review_missing == 0 and llm_review_failed == 0
     colliding_base_message_ids = len({
@@ -429,7 +459,8 @@ def run_audit(
         "matched_messages": counters["matched_messages"],
         "missing_db_messages": counters["missing_db_messages"],
         "missing_decisions": counters["missing_decisions"],
-        "llm_review_required": len(audited) - llm_review_not_applicable,
+        "llm_review_required": len(audited) - llm_review_not_applicable - source_reviews_adjudicated,
+        "source_reviews_adjudicated": source_reviews_adjudicated,
         "llm_review_completed": llm_review_completed,
         "llm_review_missing": llm_review_missing,
         "llm_review_failed": llm_review_failed,

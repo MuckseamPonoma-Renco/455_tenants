@@ -71,6 +71,8 @@ SAFE_AUDIT_KEYS = (
     "missing_decisions",
     "llm_review_required",
     "llm_review_completed",
+    "source_reviews_adjudicated",
+    "llm_review_not_applicable",
     "llm_review_missing",
     "llm_review_failed",
     "review_roster_rows",
@@ -758,6 +760,17 @@ def _certification_count(summary: dict[str, Any], name: str) -> int:
     return value
 
 
+def source_review_counts_reconcile(summary: dict[str, Any]) -> bool:
+    """Older receipts predate source-adjudication reporting; new receipts account for every row."""
+    if "source_reviews_adjudicated" not in summary:
+        return True
+    fields = ("llm_review_required", "llm_review_completed", "source_reviews_adjudicated", "llm_review_not_applicable", "audited_messages")
+    if any(type(summary.get(k)) is not int or summary[k] < 0 for k in fields):
+        return False
+    return (summary["llm_review_required"] == summary["llm_review_completed"]
+            and summary["llm_review_required"] + summary["source_reviews_adjudicated"] + summary["llm_review_not_applicable"] == summary["audited_messages"])
+
+
 def _require_certifiable_audit(summary: Any) -> dict[str, int]:
     """Require every success signal produced by the full import/audit pipeline."""
     if not isinstance(summary, dict):
@@ -779,6 +792,8 @@ def _require_certifiable_audit(summary: Any) -> dict[str, int]:
         raise LegacyReceiptCertificationError("legacy receipt audit has messages missing from the database")
     if _certification_count(summary, "missing_decisions") != 0:
         raise LegacyReceiptCertificationError("legacy receipt audit has missing decisions")
+    if not source_review_counts_reconcile(summary):
+        raise LegacyReceiptCertificationError("legacy receipt source and model review counts do not reconcile")
     if summary.get("llm_review_complete") is not True:
         raise LegacyReceiptCertificationError("legacy receipt model review is incomplete")
     if _certification_count(summary, "llm_review_missing") != 0:

@@ -15,6 +15,8 @@ if str(ROOT) not in sys.path:
 from packages.timeutil import parse_ts_to_epoch
 from scripts.audit_whatsapp_export_decisions import (
     DEFAULT_SINCE,
+    RESOLVED_REVIEWS,
+    protected_source_review,
     EXPORT_EXTENSIONS,
     _match_export_message,
     iter_export_messages,
@@ -105,6 +107,7 @@ def retry_incomplete_llm_reviews(export_path: Path, *, since: str, llm_mode: str
     ]
     pending_ids: list[str] = []
     seen_ids: set[str] = set()
+    protected_pending = 0
     with get_session() as session:
         for message in messages:
             raw, _match_method, _alternate = _match_export_message(session, message)
@@ -112,13 +115,17 @@ def retry_incomplete_llm_reviews(export_path: Path, *, since: str, llm_mode: str
                 continue
             seen_ids.add(raw.message_id)
             decision = session.get(MessageDecision, raw.message_id)
-            status, _error = llm_review_details(decision, text=raw.text or "")
+            status, _error = llm_review_details(decision, text=raw.text or "", raw=raw)
             if status in {"missing", "failed"}:
-                pending_ids.append(raw.message_id)
+                if protected_source_review(decision):
+                    protected_pending += 1
+                else:
+                    pending_ids.append(raw.message_id)
 
     result: dict[str, object] = {
         "required": len(seen_ids),
-        "pending_before": len(pending_ids),
+        "pending_before": len(pending_ids) + protected_pending,
+        "protected_review_required": protected_pending,
         "attempted": 0,
         "completed": 0,
         "failed": 0,
@@ -136,15 +143,15 @@ def retry_incomplete_llm_reviews(export_path: Path, *, since: str, llm_mode: str
                 if raw is None:
                     continue
                 previous = session.get(MessageDecision, message_id)
-                status, _ = llm_review_details(previous, text=raw.text or "")
-                if status in {"completed", "not_applicable"}:
+                status, _ = llm_review_details(previous, text=raw.text or "", raw=raw)
+                if status in RESOLVED_REVIEWS or protected_source_review(previous):
                     continue
                 touched_incident_ids = {previous.incident_id} if previous and previous.incident_id else set()
                 result["attempted"] = int(result["attempted"]) + 1
                 extractor.classify_and_upsert_incident(session, raw, allow_filing_job=False)
                 decision = session.get(MessageDecision, message_id)
-                status, error = llm_review_details(decision, text=raw.text or "")
-                if status not in {"completed", "not_applicable"}:
+                status, error = llm_review_details(decision, text=raw.text or "", raw=raw)
+                if status not in RESOLVED_REVIEWS:
                     result["failed"] = 1
                     result["error"] = error or status
                     session.rollback()

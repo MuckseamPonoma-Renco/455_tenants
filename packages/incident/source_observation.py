@@ -475,12 +475,18 @@ def errors(observation: object, text: str) -> list[str]:
             ):
                 from packages.incident.rules import _asset_status
 
-                _, named_working = _asset_status(remaining, asset.split("_")[1])
-                if not named_working and not re.search(
+                side = asset.split("_")[1]
+                _, named_working = _asset_status(remaining, side)
+                stated_working = state == "working_observation" and re.fullmatch(
+                    rf"\s*(?:the\s+)?{side}(?:\s+(?:elevator|lift))?\s+works[.!\s]*",
+                    text,
+                    re.I,
+                )
+                if not (named_working or stated_working) and not re.search(
                     r"\b(?:rode|took)\b.{0,30}\b"
-                    + asset.split("_")[1]
+                    + side
                     + r"\b|\b"
-                    + asset.split("_")[1]
+                    + side
                     + r"\b.{0,30}\b(?:fixed|repaired|restored|operating|functional|back\s+in\s+service)\b",
                     remaining,
                     re.I,
