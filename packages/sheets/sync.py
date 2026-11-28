@@ -3550,7 +3550,7 @@ def _public_proof_cell(incident: Incident | None, raw_map: dict[str, RawMessage]
     return ""
 
 
-def sync_public_updates_to_sheets(*, record_lineage: bool = True, verified_additions: set[str] | None = None):
+def sync_public_updates_to_sheets(*, record_lineage: bool = True, verified_additions: dict[str, str] | None = None):
     from packages.sheets.verified_additions import public_writer
     from contextlib import nullcontext
 
@@ -3559,7 +3559,7 @@ def sync_public_updates_to_sheets(*, record_lineage: bool = True, verified_addit
         return _sync_public_updates(record_lineage=record_lineage, verified_additions=verified_additions)
 
 
-def _sync_public_updates(*, record_lineage: bool, verified_additions: set[str] | None):
+def _sync_public_updates(*, record_lineage: bool, verified_additions: dict[str, str] | None):
     from packages.sheets import verified_additions as additive
     from packages.incident import source_observation as observations
     svc = _service()
@@ -3702,7 +3702,8 @@ def _sync_public_updates(*, record_lineage: bool, verified_additions: set[str] |
         filing_jobs_by_id=filing_jobs_by_id,
     )
     if live_before is not None:
-        update_rows, added = additive.eligible_rows(live_before, update_rows, publication_lineage, verified_additions)
+        matched = additive.matching_review_ids(verified_additions, raw_map, decision_map)
+        update_rows, added = additive.eligible_rows(live_before, update_rows, publication_lineage, matched)
         if not added:
             return {"added": 0}
         included = {additive.cells(row) for row in update_rows}

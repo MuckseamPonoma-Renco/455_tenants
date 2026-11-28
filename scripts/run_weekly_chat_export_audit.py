@@ -85,7 +85,7 @@ def publish_reviewed_archive_additions(summary):
     if not source_observation.required():
         return {"state": "source_observations_required"}
     with Path(summary["all_messages_csv"]).open(encoding="utf-8", newline="") as source:
-        verified = {row["matched_message_id"] for row in csv.DictReader(source)
+        verified = {row["matched_message_id"]: row["matched_review_fingerprint"] for row in csv.DictReader(source)
                     if row["llm_review_status"] in {"completed", "source_adjudicated"}
                     and row["matched_message_id"] and "cross_source_decision_conflict" not in row["suspect_reasons"]}
     return sync_public_updates_to_sheets(verified_additions=verified)
@@ -211,6 +211,8 @@ def main() -> None:
         action="store_true",
         help="Publish Sheets only after every required model review succeeds.",
     )
+    parser.add_argument("--publish-reviewed-additions", action="store_true",
+                        help="While an archive is held, publish only individually verified additions with a complete public readback.")
     parser.add_argument("--out-dir", help="Output directory for audit artifacts")
     args = parser.parse_args()
 
@@ -283,7 +285,7 @@ def main() -> None:
                 sheet_readback_verified = False
                 summary["ok"] = False
                 summary["error"] = f"post-sync public sheet readback failed: {str(exc)[:300]}"
-    elif args.sync_sheets_after_success and not args.skip_import and data_complete and not review_complete:
+    elif args.publish_reviewed_additions and not args.skip_import and data_complete and not review_complete:
         # Individually reviewed reports can appear while the archive stays pending.
         # Never use a partial write/readback to acknowledge the whole archive.
         try:

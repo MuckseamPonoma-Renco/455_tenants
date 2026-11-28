@@ -22,6 +22,7 @@ load_local_env_file(ROOT / ".env")
 from packages.db import MessageDecision, RawMessage, get_session  # noqa: E402
 from packages.incident.rules import classify_rules  # noqa: E402
 from packages.tasker_capture import LIVE_CAPTURE_SOURCES, find_recent_cross_source_duplicate, find_recent_duplicate, witnessed_archive  # noqa: E402
+from packages.sheets.verified_additions import review_fingerprint
 from packages.timeutil import parse_ts_to_epoch  # noqa: E402
 from packages.whatsapp.archive_witness import competing_witness_ids
 from packages.whatsapp.identity import archive_timestamp_alias_matches, iter_physical_message_identities  # noqa: E402
@@ -43,6 +44,7 @@ CSV_FIELDS = [
     "sender",
     "text",
     "matched_message_id",
+    "matched_review_fingerprint",
     "match_method",
     "stored_source",
     "cross_source_message_id",
@@ -333,6 +335,7 @@ def _row_from_message(
         "sender": message.sender,
         "text": message.text,
         "matched_message_id": raw.message_id if raw else "",
+        "matched_review_fingerprint": review_fingerprint(raw, decision) if decision is not None else "",
         "match_method": match_method,
         "stored_source": raw.source if raw else "",
         "cross_source_message_id": alternate.message_id if alternate else "",

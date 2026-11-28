@@ -1,6 +1,8 @@
 """Constrain an incomplete archive to adding individually verified public reports."""
 from collections import Counter
 from contextlib import contextmanager
+import hashlib
+import json
 
 from sqlalchemy import text
 
@@ -19,6 +21,18 @@ def public_writer():
         if not connection.scalar(text("SELECT pg_try_advisory_xact_lock(455311, 4)")):
             raise RuntimeError("Another Tenant Log writer is active")
         yield
+
+
+def review_fingerprint(raw, decision):
+    """Bind the private archive review to the exact stored source and its decision."""
+    fields = (raw.message_id, raw.chat_name, raw.sender_hash, raw.ts_iso, raw.ts_epoch,
+              raw.text, raw.attachments, decision.chosen_source, decision.final_json, decision.llm_json)
+    return hashlib.sha256(json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def matching_review_ids(receipts, raw_by_id, decisions):
+    return {mid for mid, fingerprint in receipts.items() if mid in raw_by_id and mid in decisions
+            and review_fingerprint(raw_by_id[mid], decisions[mid]) == fingerprint}
 
 
 def cells(row):

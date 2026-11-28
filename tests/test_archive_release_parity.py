@@ -137,3 +137,16 @@ def test_partial_projection_preserves_prior_rows_and_only_adds_verified_sources(
         additive.eligible_rows(grid,[goods,old[:-1]],lineage,{"good"})
     with pytest.raises(ValueError,match="Case watch changed"):
         additive.verify_layout_before_write(grid,grid[:-1])
+
+def test_partial_publication_rechecks_the_reviewed_revision(client):
+    raw = RawMessage(message_id="sample", chat_name="Fixture", sender_hash="resident", source="zip_import",
+                     ts_epoch=1790000000, text="North lift out.")
+    decision = MessageDecision(message_id="sample", chosen_source="source_observation", final_json="original", llm_json="accepted")
+    receipts = {"sample": additive.review_fingerprint(raw, decision)}
+    sources, decisions = {"sample": raw}, {"sample": decision}
+    assert additive.matching_review_ids(receipts, sources, decisions) == {"sample"}
+    raw.text = "South lift out."
+    assert additive.matching_review_ids(receipts, sources, decisions) == set()
+    raw.text = "North lift out."
+    decision.final_json = "changed"
+    assert additive.matching_review_ids(receipts, sources, decisions) == set()
