@@ -356,3 +356,16 @@ def test_runner_auth_preflight_preserves_legacy_anonymous_path(monkeypatch, tmp_
         assert _runner_hold_reason() == expected
         monkeypatch.setenv("NYC311_PASSWORD", "fixture")
         assert _runner_hold_reason() is None
+
+@pytest.mark.parametrize(("renewed", "expected"), [
+    ("ready", None), ("login_required", "runner_login_required"), ("unavailable", "runner_session_unavailable"),
+])
+def test_hosted_cookie_only_runner_checks_stale_session_before_claim(monkeypatch, tmp_path, renewed, expected):
+    for key in ("311_EMAIL", "NYC311_EMAIL", "311_PASSWORD", "NYC311_PASSWORD"):
+        monkeypatch.delenv(key, raising=False)
+    path = tmp_path / "fixture-session"
+    path.write_text("{}")
+    monkeypatch.setenv("NYC311_SESSION_STATE_PATH", str(path))
+    monkeypatch.setattr(cloud_filing.session_health, "public_status", lambda: {"state": "stale"})
+    monkeypatch.setattr(cloud_filing.session_health, "check_saved_session", lambda: {"state": renewed})
+    assert _runner_hold_reason() == expected

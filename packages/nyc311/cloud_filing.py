@@ -213,11 +213,16 @@ def reviewed_condition_snapshot(
 def _runner_hold_reason() -> str | None:
     # A hosted runner has no access to the Mac's saved login. Leave the
     # shared pending job available for the Mac without consuming an attempt.
-    if session_health.session_state_path().is_file() or (
-        (os.environ.get("311_EMAIL") or os.environ.get("NYC311_EMAIL"))
-        and (os.environ.get("311_PASSWORD") or os.environ.get("NYC311_PASSWORD"))
-    ):
+    if ((os.environ.get("311_EMAIL") or os.environ.get("NYC311_EMAIL"))
+            and (os.environ.get("311_PASSWORD") or os.environ.get("NYC311_PASSWORD"))):
         return None
+    if session_health.session_state_path().is_file():
+        receipt = session_health.public_status()
+        if receipt["state"] != "ready":
+            receipt = session_health.check_saved_session()
+        if receipt["state"] == "ready":
+            return None
+        return "runner_login_required" if receipt["state"] == "login_required" else "runner_session_unavailable"
     entry = form_contract.refresh_if_due()
     if entry.get("state") != "entry_verified":
         return "form_unverified"
