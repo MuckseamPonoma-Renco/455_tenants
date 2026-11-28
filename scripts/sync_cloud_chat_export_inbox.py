@@ -77,6 +77,7 @@ SAFE_AUDIT_KEYS = (
     "llm_review_failed",
     "review_roster_rows",
     "unique_physical_message_ids",
+    "unique_stored_messages",
     "colliding_base_message_ids",
     "collision_followup_occurrences",
 )
@@ -650,7 +651,7 @@ def compact_audit(summary: dict[str, Any]) -> dict[str, int]:
     return {
         key: int(summary[key])
         for key in SAFE_AUDIT_KEYS
-        if isinstance(summary.get(key), int) and int(summary[key]) >= 0
+        if type(summary.get(key)) is int and summary[key] >= 0
     }
 
 
@@ -720,7 +721,29 @@ def _merge_completed_receipts(state: dict[str, Any], remote_receipts: list[dict[
             completed["sha256"] = sha256
         completed["status"] = _receipt_status(completed)
         existing = state["receipts"].get(key)
-        if isinstance(existing, dict):
+        if isinstance(existing, dict) and not (
+            existing.get("sha256") and completed.get("sha256") and completed["sha256"] != existing["sha256"]
+        ):
+            local_audit = existing.get("audit") or {}
+            remote_audit = completed["audit"]
+            # Older receivers omit these two counters. Retain their verified
+            # local values only for the very same archive and reported totals.
+            if (sha256 == existing.get("sha256") and isinstance(sha256, str) and re.fullmatch(r"[0-9a-f]{64}", sha256)
+                    and "source_reviews_adjudicated" in local_audit
+                    and source_review_counts_reconcile(local_audit)):
+                counts = ("audited_messages", "llm_review_required", "llm_review_completed")
+                extra = ("source_reviews_adjudicated", "llm_review_not_applicable", "unique_stored_messages")
+                if (all(remote_audit.get(k) == local_audit[k] for k in counts)
+                        and all(remote_audit[k] == local_audit[k] for k in extra
+                                if k in local_audit and k in remote_audit)):
+                    # Retain only missing details. Existing remote facts are authoritative.
+                    for k in extra:
+                        if k in local_audit:
+                            remote_audit.setdefault(k, local_audit[k])
+                elif existing.get("status") == "ready":
+                    completed["stages"]["audit"] = _stage("error", at=acknowledged_at)
+                    completed["last_error"] = "local and remote review counts disagree"
+                    completed["status"] = _receipt_status(completed)
             for name in ("filename", "size_bytes", "staged_export"):
                 if existing.get(name) is not None:
                     completed[name] = existing[name]

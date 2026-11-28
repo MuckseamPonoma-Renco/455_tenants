@@ -185,8 +185,8 @@ def test_retry_incomplete_reviews_reprocesses_only_unreviewed_messages(client, t
 
     calls = []
 
-    def fake_classify(session, raw, *, allow_filing_job):
-        assert allow_filing_job is False
+    def fake_classify(session, raw, *, allow_filing_job, require_model_review):
+        assert allow_filing_job is False and require_model_review
         calls.append(raw.message_id)
         decision = session.get(MessageDecision, raw.message_id)
         decision.llm_json = json.dumps({"review_status": "completed", "confidence": 91})
@@ -215,8 +215,8 @@ def test_review_retry_keeps_completed_work_when_a_later_review_fails(client, tmp
             session.add(MessageDecision(message_id=m.message_id, llm_json="{}"))
         session.commit()
     calls = []
-    def classify(session, raw, *, allow_filing_job):
-        assert allow_filing_job is False
+    def classify(session, raw, *, allow_filing_job, require_model_review):
+        assert allow_filing_job is False and require_model_review
         calls.append(raw.message_id)
         d = session.get(MessageDecision, raw.message_id)
         d.llm_json = json.dumps({"review_status": "completed", "confidence": 90})

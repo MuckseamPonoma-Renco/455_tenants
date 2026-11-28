@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from packages.audit import sender_hash
 from packages.db import RawMessage
+from packages.whatsapp.attachments import parse_attachment_manifest
 
 PLACEHOLDER_RE = re.compile(r"^%[A-Za-z0-9_]+$")
 CHAT_SENDER_RE = re.compile(r"^(?P<chat>.+?)(?: \((?:\d+) messages?\))?(?:: (?P<sender>.+))?$")
@@ -168,12 +169,24 @@ def is_cross_source_duplicate_candidate(text: str | None) -> bool:
     )
 
 
+def witnessed_archive(row: RawMessage) -> bool:
+    context = parse_attachment_manifest(row.attachments).get("message_context") or {}
+    return context.get("distinct_export_witness") is True
+
+
+def same_witness(left: str | None, right: str | None) -> bool:
+    witness = _clean_sender(left).casefold()
+    return bool(witness) and witness == _clean_sender(right).casefold()
+
+
 def find_recent_cross_source_duplicate(
     session,
     *,
     text: str | None,
     ts_epoch: int | None,
     sources: tuple[str, ...],
+    sender: str | None = None,
+    require_same_witness: bool = False,
 ) -> RawMessage | None:
     if ts_epoch is None:
         return None
@@ -190,6 +203,8 @@ def find_recent_cross_source_duplicate(
         window_seconds=window,
     )
     for row in sorted(candidates, key=lambda item: abs(int(item.ts_epoch or 0) - int(ts_epoch))):
+        if (require_same_witness or witnessed_archive(row)) and not same_witness(sender, row.sender):
+            continue
         if cross_source_text_signature(row.text) == target:
             return row
     return None

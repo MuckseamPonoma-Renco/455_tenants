@@ -21,8 +21,9 @@ load_local_env_file(ROOT / ".env")
 
 from packages.db import MessageDecision, RawMessage, get_session  # noqa: E402
 from packages.incident.rules import classify_rules  # noqa: E402
-from packages.tasker_capture import LIVE_CAPTURE_SOURCES, find_recent_cross_source_duplicate, find_recent_duplicate  # noqa: E402
+from packages.tasker_capture import LIVE_CAPTURE_SOURCES, find_recent_cross_source_duplicate, find_recent_duplicate, witnessed_archive  # noqa: E402
 from packages.timeutil import parse_ts_to_epoch  # noqa: E402
+from packages.whatsapp.archive_witness import competing_witness_ids
 from packages.whatsapp.identity import archive_timestamp_alias_matches, iter_physical_message_identities  # noqa: E402
 from packages.whatsapp.parser import is_media_placeholder_text  # noqa: E402
 from packages.whatsapp.export import parse_export_path  # noqa: E402
@@ -83,6 +84,7 @@ class ExportMessage:
     text: str
     attachments: str | None
     export_message_ids: frozenset[str]
+    require_same_witness: bool = False
 
 
 def iter_export_messages(export_path: Path, *, default_chat_name: str = "Tenants WhatsApp") -> list[ExportMessage]:
@@ -91,6 +93,7 @@ def iter_export_messages(export_path: Path, *, default_chat_name: str = "Tenants
     fallback_file = Path(export_path).name
     chat_files = export.chat_files or [fallback_file]
     identities = list(iter_physical_message_identities(export.messages))
+    strict_witness = competing_witness_ids(identities)
     export_message_ids = frozenset(identity.message_id for identity in identities)
     for ordinal, identity in enumerate(identities, start=1):
         item = identity.message
@@ -108,6 +111,7 @@ def iter_export_messages(export_path: Path, *, default_chat_name: str = "Tenants
                 text=item.text,
                 attachments=item.attachments,
                 export_message_ids=export_message_ids,
+                require_same_witness=identity.message_id in strict_witness,
             )
         )
     return messages
@@ -269,6 +273,8 @@ def _match_export_message(session, message: ExportMessage) -> tuple[RawMessage |
         text=message.text,
         ts_epoch=message.ts_epoch,
         sources=LIVE_CAPTURE_SOURCES,
+        sender=message.sender,
+        require_same_witness=message.require_same_witness or (exact is not None and witnessed_archive(exact)),
     )
     if cross_source is not None and cross_source.message_id != message.message_id:
         if exact is None or exact.source in {"zip_import", "export"}:
@@ -454,6 +460,7 @@ def run_audit(
         "parsed_messages": len(messages),
         "audited_messages": len(audited),
         "unique_physical_message_ids": len({message.message_id for message in audited}),
+        "unique_stored_messages": len({row["matched_message_id"] for row in all_rows if row["matched_message_id"]}),
         "colliding_base_message_ids": colliding_base_message_ids,
         "collision_followup_occurrences": collision_followup_occurrences,
         "matched_messages": counters["matched_messages"],

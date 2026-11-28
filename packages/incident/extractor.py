@@ -1409,10 +1409,10 @@ def _forced_nonreport_choice(rules: dict, llm_choice: dict | None) -> tuple[dict
     return _normalize_choice(choice), f"guardrail_{reason}"
 
 
-def _pick_decision(session, rm: RawMessage) -> tuple[dict | None, dict, dict | None, str]:
+def _pick_decision(session, rm: RawMessage, *, require_model_review: bool = False) -> tuple[dict | None, dict, dict | None, str]:
     rules = classify_rules(rm.text)
     from packages.tasker_capture import LIVE_CAPTURE_SOURCES
-    if observations.required() and rm.source in LIVE_CAPTURE_SOURCES:
+    if observations.required() and rm.source in LIVE_CAPTURE_SOURCES and not require_model_review:
         exact = observations.deterministic_live_observation(rm.text or '')
         if exact:
             choice={**observations.decision_fields(exact),'observation':exact,
@@ -1579,7 +1579,7 @@ def _record_decision(session, rm: RawMessage, rules: dict, llm_choice: dict | No
     persisted.auto_file_candidate = bool(incident and incident_is_auto_eligible(incident))
 
 
-def classify_and_upsert_incident(session, rm: RawMessage, *, allow_filing_job: bool = True) -> str:
+def classify_and_upsert_incident(session, rm: RawMessage, *, allow_filing_job: bool = True, require_model_review: bool = False) -> str:
     existing_decision = session.get(MessageDecision, rm.message_id)
     existing_incident = (
         session.get(Incident, existing_decision.incident_id)
@@ -1624,7 +1624,7 @@ def classify_and_upsert_incident(session, rm: RawMessage, *, allow_filing_job: b
         )
         return ""
 
-    chosen, rules, llm_choice, chosen_source = _pick_decision(session, rm)
+    chosen, rules, llm_choice, chosen_source = _pick_decision(session, rm, require_model_review=require_model_review)
     if observations.required():
         candidate = (chosen or {}).get('observation') or (llm_choice or {}).get('observation')
         if isinstance(candidate,dict):

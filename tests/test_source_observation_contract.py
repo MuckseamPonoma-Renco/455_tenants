@@ -747,7 +747,7 @@ def test_lifecycle_keeps_call_fault_separate_from_a_successful_ride(
         ),
     }
 
-    def pick(session, raw):
+    def pick(session, raw, **kwargs):
         obs = observation(raw.text, **statements[raw.message_id][1])
         choice = {
             **facts.decision_fields(obs),
@@ -798,7 +798,7 @@ def test_misassigned_live_fault_does_not_inherit_an_old_outage_receipt(client, m
     current = source('current-source', current_text, current_observation, epoch=base + 60)
     choice = {**facts.decision_fields(current_observation), 'observation': current_observation,
               'confidence': 95, 'severity': 3, 'review_status': 'completed'}
-    monkeypatch.setattr(extractor, '_pick_decision', lambda *_: (choice, {}, choice, 'source_review'))
+    monkeypatch.setattr(extractor, '_pick_decision', lambda *_, **kwargs: (choice, {}, choice, 'source_review'))
     with get_session() as session:
         old_incident = Incident(incident_id='fixture', category='elevator', asset=None,
                                 status='open', title='Polluted aggregate title',
@@ -1012,7 +1012,7 @@ def test_incomplete_capture_never_files_and_full_replacement_clears_hold(
         )
         choice = {**facts.decision_fields(obs), "observation": obs, "confidence": 95}
         monkeypatch.setattr(
-            extractor, "_pick_decision", lambda *_: (choice, {}, choice, "source_model")
+            extractor, "_pick_decision", lambda *_, **kwargs: (choice, {}, choice, "source_model")
         )
         s.add(full)
         s.flush()
@@ -1091,7 +1091,7 @@ def test_top_level_model_review_hold_survives_canonicalization(client, monkeypat
         "needs_review": True,
     }
     monkeypatch.setattr(
-        extractor, "_pick_decision", lambda *_: (choice, {}, choice, "source_review")
+        extractor, "_pick_decision", lambda *_, **kwargs: (choice, {}, choice, "source_review")
     )
     with get_session() as s:
         raw = RawMessage(

@@ -18,6 +18,7 @@ from packages.db import get_session, MessageDecision, RawMessage
 from packages.audit import sender_hash
 from packages.tasker_capture import LIVE_CAPTURE_SOURCES, find_recent_cross_source_duplicate, find_recent_duplicate
 from packages.timeutil import parse_ts_to_epoch
+from packages.whatsapp.archive_witness import competing_witness_ids, preserve_distinct_witness
 from packages.whatsapp.identity import archive_timestamp_alias_matches, iter_physical_message_identities
 from packages.queue import enqueue_full_resync, enqueue_process_export_message as enqueue_process_message
 
@@ -45,6 +46,7 @@ def main() -> None:
     scheduled_ids: set[str] = set()
     resumed = 0
     identities = list(iter_physical_message_identities(parsed))
+    strict_witness = competing_witness_ids(identities)
     export_message_ids = {identity.message_id for identity in identities}
     with get_session() as s:
         for identity in identities:
@@ -83,6 +85,8 @@ def main() -> None:
                         text=m.text,
                         ts_epoch=ts_epoch,
                         sources=LIVE_CAPTURE_SOURCES,
+                        sender=m.sender,
+                        require_same_witness=mid in strict_witness,
                     )
             if duplicate:
                 deduped += 1
@@ -100,7 +104,7 @@ def main() -> None:
                 ts_iso=m.ts_iso,
                 ts_epoch=ts_epoch,
                 text=m.text,
-                attachments=m.attachments,
+                attachments=preserve_distinct_witness(m.attachments) if mid in strict_witness else m.attachments,
                 source='zip_import',
             ))
             inserted += 1

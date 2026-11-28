@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime as dt
 import json
 import os
@@ -77,6 +78,19 @@ def sync_sheets_after_success() -> None:
             os.environ["DISABLE_SHEETS_SYNC"] = previous
 
 
+def publish_reviewed_archive_additions(summary):
+    from packages.incident import source_observation
+    from packages.sheets.sync import sync_public_updates_to_sheets
+
+    if not source_observation.required():
+        return {"state": "source_observations_required"}
+    with Path(summary["all_messages_csv"]).open(encoding="utf-8", newline="") as source:
+        verified = {row["matched_message_id"] for row in csv.DictReader(source)
+                    if row["llm_review_status"] in {"completed", "source_adjudicated"}
+                    and row["matched_message_id"] and "cross_source_decision_conflict" not in row["suspect_reasons"]}
+    return sync_public_updates_to_sheets(verified_additions=verified)
+
+
 def verify_public_sheet_readback() -> dict[str, object]:
     """Read the live tenant log back and compare it with DB-backed rendering."""
     from scripts.audit_public_tenant_log import run_audit as run_public_audit
@@ -148,13 +162,16 @@ def retry_incomplete_llm_reviews(export_path: Path, *, since: str, llm_mode: str
                     continue
                 touched_incident_ids = {previous.incident_id} if previous and previous.incident_id else set()
                 result["attempted"] = int(result["attempted"]) + 1
-                extractor.classify_and_upsert_incident(session, raw, allow_filing_job=False)
+                extractor.classify_and_upsert_incident(session, raw, allow_filing_job=False, require_model_review=True)
                 decision = session.get(MessageDecision, message_id)
                 status, error = llm_review_details(decision, text=raw.text or "", raw=raw)
                 if status not in RESOLVED_REVIEWS:
-                    result["failed"] = 1
+                    result["failed"] += 1
                     result["error"] = error or status
                     session.rollback()
+                    if error == "invalid_model_output":
+                        # An unclassifiable message must not starve independent reports.
+                        continue
                     return result
                 if decision and decision.incident_id:
                     touched_incident_ids.add(decision.incident_id)
@@ -166,7 +183,7 @@ def retry_incomplete_llm_reviews(export_path: Path, *, since: str, llm_mode: str
                 result["completed"] = int(result["completed"]) + 1
             except Exception as exc:
                 session.rollback()
-                result["failed"] = 1
+                result["failed"] += 1
                 result["error"] = str(exc)[:300]
                 return result
     return result
@@ -266,6 +283,13 @@ def main() -> None:
                 sheet_readback_verified = False
                 summary["ok"] = False
                 summary["error"] = f"post-sync public sheet readback failed: {str(exc)[:300]}"
+    elif args.sync_sheets_after_success and not args.skip_import and data_complete and not review_complete:
+        # Individually reviewed reports can appear while the archive stays pending.
+        # Never use a partial write/readback to acknowledge the whole archive.
+        try:
+            summary["independent_publication"] = publish_reviewed_archive_additions(summary)
+        except Exception as exc:
+            summary["independent_publication"] = {"state": "held", "error": str(exc)[:300]}
     summary["sheet_sync_requested"] = bool(args.sync_sheets_after_success)
     summary["sheet_sync_complete"] = bool(sheet_sync_complete)
     summary["sheet_readback_requested"] = bool(args.sync_sheets_after_success)
