@@ -159,6 +159,7 @@ def _store_capture_payload(
     )
     if export_duplicate:
         previous_source = export_duplicate.source
+        previous_attachments = export_duplicate.attachments
         _promote_live_capture_over_export(
             export_duplicate,
             prepared,
@@ -166,7 +167,13 @@ def _store_capture_payload(
             incoming_attachments=payload.attachments,
         )
         prepared['message_id'] = export_duplicate.message_id
-        prepared['reprocess'] = True
+        # In immutable-source mode a replay of an already stored export message
+        # adds no evidence. A retry must not run inference and publish it again.
+        prepared['reprocess'] = (
+            previous_source != export_duplicate.source
+            or previous_attachments != export_duplicate.attachments
+            or session.get(MessageDecision, export_duplicate.message_id) is None
+        )
         prepared['promoted_from_source'] = previous_source
         return prepared, False
 

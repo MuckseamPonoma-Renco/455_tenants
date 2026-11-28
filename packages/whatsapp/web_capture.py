@@ -753,6 +753,11 @@ def _post_messages(client: httpx.Client, config: WhatsAppCaptureConfig, messages
             last_error = exc
             if exc.response.status_code < 500:
                 break
+        except httpx.ReadTimeout as exc:
+            # The server may have committed the batch. Leave the cursor intact
+            # for the next capture pass instead of posting to the same Mac twice.
+            last_error = exc
+            break
         except Exception as exc:
             last_error = exc
 
@@ -1229,7 +1234,7 @@ def _ensure_page(runtime: PlaywrightCaptureRuntime) -> Page:
 
 def run_capture_loop(config: WhatsAppCaptureConfig, *, once: bool = False) -> dict[str, Any]:
     state = CaptureStateStore(config.state_path)
-    client = httpx.Client(timeout=20.0)
+    client = httpx.Client(timeout=httpx.Timeout(20.0, read=120.0))
     runtime = _launch_context(config)
     try:
         page = _ensure_page(runtime)
