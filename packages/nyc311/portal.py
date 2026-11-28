@@ -9,16 +9,16 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urljoin, urlparse
+from urllib.parse import parse_qs, urljoin, urlparse
 from zoneinfo import ZoneInfo
 
 from playwright.sync_api import Error as PlaywrightError
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import Page, expect, sync_playwright
 
 from packages.local_env import load_local_env_file
 from packages.nyc311.address import canonicalize_building_address
 from packages.nyc311.tracker import normalize_sr_number
-from packages.nyc311 import session_health
+from packages.nyc311 import form_contract, session_health
 
 PORTAL_BASE_URL = "https://portal.311.nyc.gov"
 PORTAL_HOME_URL = f"{PORTAL_BASE_URL}/"
@@ -329,16 +329,8 @@ def _maybe_sign_in(page: Page) -> bool:
         raise PortalHumanVerificationRequired(reason="sign_in") from None
 
 
-def _open_elevator_flow(page: Page) -> None:
-    page.goto(ELEVATOR_ARTICLE_URL, wait_until="domcontentloaded", timeout=120_000)
-    page.wait_for_timeout(1500)
-    js = page.locator("a.contentaction").first.get_attribute("onclick")
-    if not js:
-        raise RuntimeError("NYC311 elevator complaint launcher not found")
-    previous_url = page.url
-    page.evaluate(js.replace("javascript:", ""))
-    _wait_for_url_change(page, previous_url)
-    page.wait_for_timeout(1200)
+def _open_elevator_flow(page: Page) -> str:
+    return form_contract.open_entry(page)
 
 
 def _pick_best_address_match(records: list[dict[str, Any]], query: str, preferred_zip: str = "") -> PortalAddressMatch:
@@ -472,24 +464,32 @@ def _review_has_address(review_text: str, payload: dict[str, Any]) -> bool:
 def _save_screenshot(page: Page, screenshot_dir: Path | None, label: str) -> str | None:
     if screenshot_dir is None:
         return None
-    screenshot_dir.mkdir(parents=True, exist_ok=True)
-    filename = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{_safe_name(label)}.png"
+    screenshot_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    filename = f"{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}_{_safe_name(label)}.png"
     path = screenshot_dir / filename
     page.screenshot(path=str(path), full_page=True)
     path.chmod(0o600)
     return str(path)
 
 
-def _extract_confirmation_sr_number(page: Page, confirmation_text: str) -> str | None:
-    from_text = normalize_sr_number(confirmation_text)
-    if from_text:
-        return from_text
-    try:
-        details_link = page.locator('a[href*="sr-details/?srnum="]').first
-        href = details_link.get_attribute("href")
-        return normalize_sr_number(href or "")
-    except Exception:
+def _extract_confirmation_sr_number(page: Page, confirmation_text: str, *, review_text: str = "") -> str | None:
+    """An echoed old SR or an unrelated eight-digit number is not a receipt."""
+    location = urlparse(page.url)
+    if location.scheme != "https" or location.netloc != "portal.311.nyc.gov":
         return None
+    def numbers(text):
+        return {"311-" + n for n in re.findall(r"\b311[-\s]?(\d{8})\b", text, re.I)}
+    existing = numbers(review_text)
+    candidates = numbers(confirmation_text) - existing
+    for href in page.locator('a[href*="sr-details/"]').evaluate_all("(links) => links.map(link => link.href)"):
+        target = urlparse(urljoin(page.url, href))
+        if target.scheme == "https" and target.netloc == "portal.311.nyc.gov" and target.path.rstrip("/") == "/sr-details":
+            for sr in parse_qs(target.query).get("srnum", []):
+                if re.fullmatch(r"311-\d{8}", sr) and sr not in existing:
+                    candidates.add(sr)
+    if len(candidates) != 1:
+        return None
+    return candidates.pop()
 
 
 def _extract_lookup_status(page_text: str) -> str | None:
@@ -523,6 +523,69 @@ def _extract_lookup_status(page_text: str) -> str | None:
 
 def _lookup_matches(page_text: str, sr_number: str) -> bool:
     return bool(re.search(r"\bSR Number\s+" + re.escape(sr_number) + r"\b", page_text, re.I))
+
+
+def _finish_modern(page, *, description, building, observed, screenshots, before_submit,
+                   timeout_seconds=60, human_wait_seconds=0, weather_question=None):
+    from packages.nyc311 import elevator_v2
+
+    if not callable(before_submit):
+        raise PortalSubmissionCancelled("A job-bound final fence is required")
+    if not _is_portal_authenticated(page):
+        raise PortalHumanVerificationRequired(reason="sign_in")
+    if _human_verification_required(page) and human_wait_seconds:
+        print("NYC311 requires human verification in the visible browser.", flush=True)
+        deadline = time.monotonic() + min(900, max(0, human_wait_seconds))
+        while _human_verification_required(page) and time.monotonic() < deadline:
+            page.wait_for_timeout(500)
+    if _human_verification_required(page):
+        raise PortalHumanVerificationRequired(evidence_path=_save_screenshot(page, screenshots, "verification_needed"))
+    full = f"{building['street_address'].upper()}, {building['borough'].upper()}"
+    review = elevator_v2.verify_review(page, description=description, full_address=full, observed=observed, weather_question=weather_question)
+    if not review["submit_control_enabled"]:
+        # The city enables the final control after its client-side validation.
+        # Wait for that change without interacting with a disabled control.
+        button = page.get_by_role("button", name="Complete and Submit", exact=True)
+        try:
+            expect(button).to_be_enabled(timeout=min(timeout_seconds * 1000, 10000))
+        except AssertionError:
+            if _human_verification_required(page):
+                raise PortalHumanVerificationRequired(evidence_path=_save_screenshot(page, screenshots, "verification_needed"))
+            raise form_contract.PortalContractBlocked("final_control_disabled") from None
+    review_path = _save_screenshot(page, screenshots, "modern_signed_in_review")
+    reviewed = page.locator("body").inner_text()
+    reviewed += " " + " ".join(page.locator('a[href*="srnum="]').evaluate_all("(xs)=>xs.map(x=>x.href)"))
+    if not before_submit():
+        raise PortalSubmissionCancelled("Current job or source changed")
+    try:
+        final = elevator_v2.verify_review(page, description=description, full_address=full, observed=observed, weather_question=weather_question)
+        if not (_is_portal_authenticated(page) and final["submit_control_enabled"]) or _human_verification_required(page):
+            raise RuntimeError("Signed-in review control changed after arming")
+        # One normal user-interface click; once armed any ambiguity is terminal.
+        page.get_by_role("button", name="Complete and Submit", exact=True).click(timeout=5000)
+        deadline = time.monotonic() + timeout_seconds
+        receipt = None
+        while time.monotonic() < deadline:
+            receipt = elevator_v2.confirmation_receipt(page, reviewed)
+            if receipt:
+                break
+            page.wait_for_timeout(250)
+        if not receipt:
+            raise ValueError("City did not return a unique labeled new SR on its summary")
+        number, text = receipt
+        try:
+            captured = _save_screenshot(page, screenshots, "modern_confirmation")
+        except Exception:
+            captured = None
+        return PortalSubmissionResult(number, text, page.url, "", building["full_address"], True,
+                                      review_path, captured)
+    except Exception as exc:
+        try:
+            evidence = _save_screenshot(page, screenshots, "modern_submission_unknown")
+        except Exception:
+            evidence = None
+        raise PortalSubmissionUncertain("Reconcile the official account before any retry",
+                                        evidence_path=evidence) from exc
 
 
 def submit_elevator_complaint(
@@ -564,7 +627,37 @@ def submit_elevator_complaint(
         if login_used and session_version is not None:
             session_version = _save_verified_session(context, page, expected_fingerprint=session_version)
 
-        _open_elevator_flow(page)
+        family = _open_elevator_flow(page)
+        if family == form_contract.NEW_FORM:
+            from packages.nyc311.drafts import source_supports_unknown_weather
+            from packages.nyc311.elevator_v2 import prepare_review
+            try:
+                if not login_used or not _is_portal_authenticated(page):
+                    raise PortalHumanVerificationRequired(reason="sign_in")
+                if submit_live:
+                    from packages.incident.source_observation import required
+                    if not required() or not payload.get("source_evidence") or not callable(before_submit):
+                        raise form_contract.PortalContractBlocked("verified_source_and_filing_job_required")
+                building = canonicalize_building_address(payload.get("building"))
+                observed = datetime.fromisoformat(payload["incident"]["start_ts"].replace("Z", "+00:00"))
+                reviewed = prepare_review(page, description=description, observed=observed,
+                               weather_unknown_allowed=lambda: source_supports_unknown_weather(payload),
+                               street=building["street_address"], borough=building["borough"], zip_code=building["zip"])
+                if not login_used or not _is_portal_authenticated(page):
+                    raise PortalHumanVerificationRequired(reason="sign_in")
+                if submit_live:
+                    return _finish_modern(page, description=description, building=building, observed=observed,
+                                          screenshots=screenshot_path, before_submit=before_submit,
+                                          human_wait_seconds=human_verification_timeout_seconds,
+                                          weather_question=reviewed["weather_question"])
+                return PortalSubmissionResult(
+                    service_request_number=None, confirmation_text=page.locator("body").inner_text(),
+                    final_url=page.url, address_id="", address_text=building["full_address"], login_used=True,
+                    review_screenshot_path=_save_screenshot(page, screenshot_path, "modern_review"),
+                    confirmation_screenshot_path=None,
+                )
+            finally:
+                browser.close()
         _set_value(page, "#n311_additionaldetailsid_select", "0023fcab-0291-e811-a964-000d3a199997")
         page.locator("#n311_description").fill(description, force=True)
         page.locator("#n311_datetimeobserved_datepicker_description").fill(_observed_at_text(payload), force=True)
@@ -637,7 +730,7 @@ def submit_elevator_complaint(
                     || !!document.querySelector('a[href*="sr-details/?srnum=311-"]');
             }""", timeout=60000)
             confirmation_text = page.locator("body").inner_text()
-            service_request_number = _extract_confirmation_sr_number(page, confirmation_text)
+            service_request_number = _extract_confirmation_sr_number(page, confirmation_text, review_text=review_text)
             if not service_request_number:
                 raise RuntimeError("No numbered NYC311 receipt after final submit")
             # Screenshots are evidence aids, not a reason to lose a real receipt.

@@ -92,6 +92,39 @@ def _short_description(inc: Incident) -> str:
     return f"{subject} not working."
 
 
+# A mention prompts review; it is never itself evidence that weather caused the outage.
+_WEATHER_CONTEXT = re.compile(
+    r"\b(?:weather|(?:thunder|snow|wind|rain|ice|tropical)?storms?|downpours?|"
+    r"rain(?:s|ed|ing|fall)?|flood(?:s|ed|ing)?|hurricanes?|blizzards?|tornado(?:es)?|"
+    r"snow(?:ed|ing|fall)?|high winds?|heavy winds?|lightning|tempest(?:s|ad)?|"
+    r"tormentas?|lluvias?|hurac[aá]n(?:es)?|inundaci[oó]n(?:es)?|mal tiempo|"
+    r"шторм\w*|гроз\w*|погод\w*|дожд\w*|ураган\w*|буря|снегопад\w*)\b",
+    re.IGNORECASE,
+)
+
+
+def source_supports_unknown_weather(payload: dict) -> bool:
+    """Use the City's explicit unknown option only on bound sources without weather evidence."""
+    from packages.db import SessionLocal
+    from packages.incident.source_observation import source_hash
+    from packages.whatsapp.attachments import parse_attachment_manifest
+
+    evidence = payload.get("source_evidence") or {}
+    message_id = evidence.get("message_id")
+    refs = set(filter(None, (payload.get("incident", {}).get("proof_refs") or "").split(",")))
+    if not message_id or message_id not in refs or _WEATHER_CONTEXT.search(payload.get("description") or ""):
+        return False
+    with SessionLocal() as session:
+        sources = {raw.message_id: raw for raw in session.scalars(select(RawMessage).where(RawMessage.message_id.in_(refs)))}
+        if sources.keys() != refs or source_hash(sources[message_id].text) != evidence.get("source_sha256"):
+            return False
+        for raw in sources.values():
+            context = parse_attachment_manifest(raw.attachments).get("message_context") or {}
+            if _WEATHER_CONTEXT.search(raw.text) or _WEATHER_CONTEXT.search(str(context.get("reply_text") or "")):
+                return False
+    return True
+
+
 def build_filing_draft(inc: Incident, *, preferred_message_id: str | None = None) -> FilingDraft | None:
     load_local_env_file()
     building_name = _env("BUILDING_NAME", "Building")

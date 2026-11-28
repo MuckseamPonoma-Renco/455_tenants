@@ -338,6 +338,7 @@ def run_import_and_audit(export_path: Path, *, since: str) -> dict[str, Any]:
         "--out-dir",
         str(audit_dir),
         "--sync-sheets-after-success",
+        "--publish-reviewed-additions",
     ]
     completed = subprocess.run(
         cmd,

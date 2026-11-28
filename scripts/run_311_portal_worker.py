@@ -20,6 +20,9 @@ from packages.nyc311.session_health import check_saved_session
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the NYC311 portal Playwright worker once or look up an SR.")
+    parser.add_argument("--check-form", action="store_true", help="Read the empty elevator form without login, input, Next, or final submission.")
+    parser.add_argument("--rehearse-form", action="store_true", help="Exercise the public What controls in an isolated anonymous browser with synthetic input. Uses the city’s static pages offline through Review.")
+    parser.add_argument("--review-job", type=int, metavar="JOB_ID", help="Open one eligible current job through real signed-in Review. Closes before Submit and never changes queue state.")
     parser.add_argument("--headful", action="store_true", help="Show the browser instead of running headless.")
     parser.add_argument("--lookup", metavar="SR_NUMBER", help="Look up a single NYC311 service request in the portal.")
     parser.add_argument("--skip-lookup", action="store_true", help="Skip portal status lookup after a new submission.")
@@ -30,6 +33,32 @@ def main() -> None:
     args = parser.parse_args()
 
     load_local_env_file()
+    if args.check_form or args.rehearse_form or args.review_job is not None:
+        if sum((args.check_form, args.rehearse_form, args.review_job is not None)) != 1 or args.sign_in or args.check_session or args.lookup or args.resume_human_job is not None:
+            parser.error("--check-form cannot be combined with other actions")
+        from packages.nyc311 import form_contract
+        if args.review_job is not None:
+            from packages.db import get_session
+            from packages.nyc311.planner import assisted_preview_payload
+            with get_session() as session:
+                try:
+                    payload = assisted_preview_payload(session, args.review_job)
+                except ValueError as exc:
+                    parser.error(str(exc))
+            from packages.nyc311.portal import submit_elevator_complaint
+            result = submit_elevator_complaint(payload, headless=True, submit_live=False)
+            print(json.dumps({"review_seen": True, "authenticated": result.login_used,
+                              "review_evidence": result.review_screenshot_path, "submitted": False}, indent=2))
+            return
+        if args.rehearse_form:
+            from scripts.rehearse_311_form import run as rehearse
+            print(json.dumps(rehearse(), indent=2))
+            return
+        result = form_contract.probe()
+        print(json.dumps({**result, "revision": form_contract.ADAPTER_REVISION}))
+        if result["state"] != "entry_verified":
+            raise SystemExit(1)
+        return
     if args.check_session:
         if args.sign_in or args.lookup or args.resume_human_job is not None:
             parser.error("--check-session cannot be combined with other actions")

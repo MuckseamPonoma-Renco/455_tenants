@@ -12,6 +12,8 @@ from packages.tasker_capture import (
     cross_source_duplicate_window_seconds,
     cross_source_text_signature,
     is_cross_source_duplicate_candidate,
+    same_witness,
+    witnessed_archive,
 )
 from packages.whatsapp.attachments import merge_attachment_manifests
 
@@ -100,7 +102,8 @@ def find_exact_cross_source_duplicate_pairs(session, *, normalize_export_annotat
             candidates = [
                 item
                 for item in live_rows
-                if item.message_id not in used_live_ids
+                if (not witnessed_archive(archive) or same_witness(archive.sender, item.sender))
+                and item.message_id not in used_live_ids
                 and abs(int(item.ts_epoch or 0) - int(archive.ts_epoch or 0)) <= window
             ]
             if not candidates:

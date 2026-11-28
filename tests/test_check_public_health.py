@@ -25,7 +25,7 @@ def test_healthy_processes_do_not_hide_incomplete_311_status_monitoring(state):
 @pytest.mark.parametrize('state', ['login_required', 'stale', 'unverified', 'unavailable'])
 def test_green_processes_do_not_hide_unusable_nyc311_login(state):
     payload = _payload()
-    payload.update(auto_file_enabled=True, nyc311_session={'configured': True, 'state': state, 'has_error': True})
+    payload.update(auto_file_enabled=True, nyc311_filing={'has_error': False}, nyc311_session={'configured': True, 'state': state, 'has_error': True})
     failures, _ = validate_health(payload, now=dt.datetime(2026, 7, 20, 2, 0, tzinfo=dt.UTC),
         max_capture_age_seconds=600, max_automation_age_seconds=1200, max_import_age_seconds=3600)
     assert failures == ['NYC311 session requires attention: ' + state]
@@ -378,3 +378,12 @@ def test_validate_health_still_requires_configured_database_and_valid_probe_cont
             max_import_age_seconds=3600,
         )
         assert failures
+
+
+def test_saved_login_and_existing_case_monitoring_do_not_mask_failed_new_filing():
+    payload = _payload()
+    payload.update(auto_file_enabled=True, nyc311_session={'configured':True,'state':'ready','has_error':False},
+                   nyc311_status={'state':'ready','has_error':False,'total':80,'fresh':80},
+                   nyc311_filing={'state':'filing_needs_attention','has_error':True,'failed':1,'exhausted':1})
+    failures,_=validate_health(payload,now=dt.datetime(2026,7,20,2,0,tzinfo=dt.UTC),max_capture_age_seconds=600,max_automation_age_seconds=1200,max_import_age_seconds=3600)
+    assert failures == ['NYC311 new filings need attention: filing_needs_attention']

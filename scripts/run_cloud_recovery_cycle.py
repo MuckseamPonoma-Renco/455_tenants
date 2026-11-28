@@ -90,7 +90,8 @@ def _verified_filing_receipt(receipt: Any, *, now: dt.datetime | None = None) ->
              "llm_review_required", "llm_review_completed", "llm_review_missing", "llm_review_failed")
     if any(type(audit.get(name)) is not int or audit[name] < 0 for name in names):
         return False
-    return (audit["audited_messages"] > 0
+    from scripts.sync_cloud_chat_export_inbox import source_review_counts_reconcile
+    return (source_review_counts_reconcile(audit) and audit["audited_messages"] > 0
             and audit["matched_messages"] == audit["audited_messages"]
             and audit["llm_review_required"] == audit["llm_review_completed"]
             and not any(audit[name] for name in ("missing_db_messages", "missing_decisions", "llm_review_missing", "llm_review_failed")))

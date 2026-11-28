@@ -475,12 +475,18 @@ def errors(observation: object, text: str) -> list[str]:
             ):
                 from packages.incident.rules import _asset_status
 
-                _, named_working = _asset_status(remaining, asset.split("_")[1])
-                if not named_working and not re.search(
+                side = asset.split("_")[1]
+                _, named_working = _asset_status(remaining, side)
+                stated_working = state == "working_observation" and re.fullmatch(
+                    rf"\s*(?:the\s+)?{side}(?:\s+(?:elevator|lift))?\s+works[.!\s]*",
+                    text,
+                    re.I,
+                )
+                if not (named_working or stated_working) and not re.search(
                     r"\b(?:rode|took)\b.{0,30}\b"
-                    + asset.split("_")[1]
+                    + side
                     + r"\b|\b"
-                    + asset.split("_")[1]
+                    + side
                     + r"\b.{0,30}\b(?:fixed|repaired|restored|operating|functional|back\s+in\s+service)\b",
                     remaining,
                     re.I,
@@ -824,6 +830,17 @@ def filing_condition(observation: dict | None) -> bool:
     )
 
 
+def filing_source_scope(raw):
+    """SQL scope for a contradiction from any intake at this building."""
+    from sqlalchemy import func, or_
+    from packages.db import RawMessage
+    from packages.sheets.sync import _allowed_public_chat_names
+
+    names = _allowed_public_chat_names() | {(raw.chat_name or "").casefold()}
+    return or_(func.lower(RawMessage.chat_name).in_(names),
+               RawMessage.source.in_(("report_form", "operator_confirmation")))
+
+
 def filing_evidence(
     session,
     incident,
@@ -846,7 +863,6 @@ def filing_evidence(
         .order_by(RawMessage.ts_epoch.desc())
     ).all()
     now = datetime.now(timezone.utc).timestamp()
-    later = []
     for raw, decision in rows:
         observation = from_decision(decision, raw)
         if observation is None:
@@ -871,21 +887,21 @@ def filing_evidence(
         )
         contradicted = False
         if eligible:
-            # A restoration in a separate incident is still relevant evidence.
-            # The old incident grouping must not hide a newer operating report.
+            # Chat exports can round to a minute. Within an overlapping
+            # minute neither insertion order nor incident grouping establishes
+            # that an apparently contradictory observation happened first.
             newer = session.execute(
                 select(RawMessage, MessageDecision)
                 .join(
                     MessageDecision, RawMessage.message_id == MessageDecision.message_id
                 )
                 .where(
-                    RawMessage.ts_epoch > raw.ts_epoch,
-                    RawMessage.ts_epoch <= int(now),
-                    RawMessage.chat_name.in_(chat_aliases(raw.chat_name)),
-                    MessageDecision.category == "elevator",
+                    RawMessage.message_id != raw.message_id,
+                    RawMessage.ts_epoch >= raw.ts_epoch // 60 * 60,
+                    RawMessage.ts_epoch <= int(now) + 60,
                     or_(
-                        MessageDecision.incident_id != incident.incident_id,
-                        MessageDecision.incident_id.is_(None),
+                        MessageDecision.incident_id == incident.incident_id,
+                        (MessageDecision.category == "elevator") & filing_source_scope(raw),
                     ),
                 )
             ).all()
@@ -894,7 +910,7 @@ def filing_evidence(
                 for nr, nd in newer
                 if (value := from_decision(nd, nr)) is not None
             ]
-            for next_observation in [*later, *newer_observations]:
+            for next_observation in newer_observations:
                 if next_observation["time_scope"] != "current":
                     continue
                 next_state = next_observation["state"]
@@ -953,7 +969,6 @@ def filing_evidence(
                 preferred_message_id is None or raw.message_id == preferred_message_id
             ):
                 return raw, decision, observation
-        later.append(observation)
     return None
 
 

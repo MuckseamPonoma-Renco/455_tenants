@@ -176,7 +176,7 @@ def test_run_portal_filing_once_marks_job_submitted(client, monkeypatch):
 
     monkeypatch.setattr(
         'packages.nyc311.portal_worker.submit_elevator_complaint',
-        lambda payload, **kwargs: PortalSubmissionResult(
+        lambda payload, **kwargs: kwargs['before_submit']() and PortalSubmissionResult(
             service_request_number='311-77778888',
             confirmation_text='Confirmation 311-77778888',
             final_url='https://portal.311.nyc.gov/confirmation',
@@ -426,22 +426,14 @@ def test_wait_for_url_change_passes_previous_url_by_keyword():
 
 
 def test_extract_confirmation_sr_number_falls_back_to_details_link():
-    class FakeLink:
-        def get_attribute(self, name):
-            assert name == 'href'
-            return 'https://portal.311.nyc.gov/sr-details/?srnum=311-27014524'
-
-    class FakeLocator:
-        @property
-        def first(self):
-            return FakeLink()
-
-    class FakePage:
-        def locator(self, selector):
-            assert selector == 'a[href*="sr-details/?srnum="]'
-            return FakeLocator()
-
-    assert _extract_confirmation_sr_number(FakePage(), 'submitted successfully') == '311-27014524'
+    from types import SimpleNamespace
+    link = 'https://portal.311.nyc.gov/sr-details/?srnum=311-12340001'
+    page = SimpleNamespace(url='https://portal.311.nyc.gov/confirmation', locator=lambda _: SimpleNamespace(evaluate_all=lambda _: [link]))
+    assert _extract_confirmation_sr_number(page, 'submitted successfully') == '311-12340001'
+    assert _extract_confirmation_sr_number(page, 'submitted successfully', review_text='prior 311-12340001') is None
+    assert _extract_confirmation_sr_number(page, 'SR 311-87654321') is None
+    page.url = 'https://example.invalid/confirmation'
+    assert _extract_confirmation_sr_number(page, '311-12340001') is None
 
 
 def test_extract_lookup_status_prefers_sr_status_label():

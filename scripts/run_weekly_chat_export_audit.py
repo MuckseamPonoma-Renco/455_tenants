@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime as dt
 import json
 import os
@@ -15,6 +16,8 @@ if str(ROOT) not in sys.path:
 from packages.timeutil import parse_ts_to_epoch
 from scripts.audit_whatsapp_export_decisions import (
     DEFAULT_SINCE,
+    RESOLVED_REVIEWS,
+    protected_source_review,
     EXPORT_EXTENSIONS,
     _match_export_message,
     iter_export_messages,
@@ -75,6 +78,19 @@ def sync_sheets_after_success() -> None:
             os.environ["DISABLE_SHEETS_SYNC"] = previous
 
 
+def publish_reviewed_archive_additions(summary):
+    from packages.incident import source_observation
+    from packages.sheets.sync import sync_public_updates_to_sheets
+
+    if not source_observation.required():
+        return {"state": "source_observations_required"}
+    with Path(summary["all_messages_csv"]).open(encoding="utf-8", newline="") as source:
+        verified = {row["matched_message_id"]: row["matched_review_fingerprint"] for row in csv.DictReader(source)
+                    if row["llm_review_status"] in {"completed", "source_adjudicated"}
+                    and row["matched_message_id"] and "cross_source_decision_conflict" not in row["suspect_reasons"]}
+    return sync_public_updates_to_sheets(verified_additions=verified)
+
+
 def verify_public_sheet_readback() -> dict[str, object]:
     """Read the live tenant log back and compare it with DB-backed rendering."""
     from scripts.audit_public_tenant_log import run_audit as run_public_audit
@@ -105,6 +121,7 @@ def retry_incomplete_llm_reviews(export_path: Path, *, since: str, llm_mode: str
     ]
     pending_ids: list[str] = []
     seen_ids: set[str] = set()
+    protected_pending = 0
     with get_session() as session:
         for message in messages:
             raw, _match_method, _alternate = _match_export_message(session, message)
@@ -112,13 +129,17 @@ def retry_incomplete_llm_reviews(export_path: Path, *, since: str, llm_mode: str
                 continue
             seen_ids.add(raw.message_id)
             decision = session.get(MessageDecision, raw.message_id)
-            status, _error = llm_review_details(decision, text=raw.text or "")
+            status, _error = llm_review_details(decision, text=raw.text or "", raw=raw)
             if status in {"missing", "failed"}:
-                pending_ids.append(raw.message_id)
+                if protected_source_review(decision):
+                    protected_pending += 1
+                else:
+                    pending_ids.append(raw.message_id)
 
     result: dict[str, object] = {
         "required": len(seen_ids),
-        "pending_before": len(pending_ids),
+        "pending_before": len(pending_ids) + protected_pending,
+        "protected_review_required": protected_pending,
         "attempted": 0,
         "completed": 0,
         "failed": 0,
@@ -136,18 +157,21 @@ def retry_incomplete_llm_reviews(export_path: Path, *, since: str, llm_mode: str
                 if raw is None:
                     continue
                 previous = session.get(MessageDecision, message_id)
-                status, _ = llm_review_details(previous, text=raw.text or "")
-                if status in {"completed", "not_applicable"}:
+                status, _ = llm_review_details(previous, text=raw.text or "", raw=raw)
+                if status in RESOLVED_REVIEWS or protected_source_review(previous):
                     continue
                 touched_incident_ids = {previous.incident_id} if previous and previous.incident_id else set()
                 result["attempted"] = int(result["attempted"]) + 1
-                extractor.classify_and_upsert_incident(session, raw, allow_filing_job=False)
+                extractor.classify_and_upsert_incident(session, raw, allow_filing_job=False, require_model_review=True)
                 decision = session.get(MessageDecision, message_id)
-                status, error = llm_review_details(decision, text=raw.text or "")
-                if status not in {"completed", "not_applicable"}:
-                    result["failed"] = 1
+                status, error = llm_review_details(decision, text=raw.text or "", raw=raw)
+                if status not in RESOLVED_REVIEWS:
+                    result["failed"] += 1
                     result["error"] = error or status
                     session.rollback()
+                    if error == "invalid_model_output":
+                        # An unclassifiable message must not starve independent reports.
+                        continue
                     return result
                 if decision and decision.incident_id:
                     touched_incident_ids.add(decision.incident_id)
@@ -159,7 +183,7 @@ def retry_incomplete_llm_reviews(export_path: Path, *, since: str, llm_mode: str
                 result["completed"] = int(result["completed"]) + 1
             except Exception as exc:
                 session.rollback()
-                result["failed"] = 1
+                result["failed"] += 1
                 result["error"] = str(exc)[:300]
                 return result
     return result
@@ -187,6 +211,8 @@ def main() -> None:
         action="store_true",
         help="Publish Sheets only after every required model review succeeds.",
     )
+    parser.add_argument("--publish-reviewed-additions", action="store_true",
+                        help="While an archive is held, publish only individually verified additions with a complete public readback.")
     parser.add_argument("--out-dir", help="Output directory for audit artifacts")
     args = parser.parse_args()
 
@@ -259,6 +285,13 @@ def main() -> None:
                 sheet_readback_verified = False
                 summary["ok"] = False
                 summary["error"] = f"post-sync public sheet readback failed: {str(exc)[:300]}"
+    elif args.publish_reviewed_additions and not args.skip_import and data_complete and not review_complete:
+        # Individually reviewed reports can appear while the archive stays pending.
+        # Never use a partial write/readback to acknowledge the whole archive.
+        try:
+            summary["independent_publication"] = publish_reviewed_archive_additions(summary)
+        except Exception as exc:
+            summary["independent_publication"] = {"state": "held", "error": str(exc)[:300]}
     summary["sheet_sync_requested"] = bool(args.sync_sheets_after_success)
     summary["sheet_sync_complete"] = bool(sheet_sync_complete)
     summary["sheet_readback_requested"] = bool(args.sync_sheets_after_success)

@@ -1,3 +1,9 @@
+from unittest.mock import Mock
+
+import httpx
+import pytest
+
+from packages.audit import sender_hash
 from packages.db import RawMessage, get_session
 from packages.timeutil import parse_ts_to_epoch
 from packages.whatsapp.attachments import attachment_items, build_attachment_manifest, parse_attachment_manifest
@@ -14,6 +20,55 @@ from packages.whatsapp.parser import parse_export_text
 
 def auth_headers():
     return {"Authorization": "Bearer test-token"}
+
+
+def test_read_timeout_keeps_a_committed_batch_out_of_immediate_fallback():
+    from dataclasses import replace
+
+    config = replace(web_capture.capture_config_from_env(chat_names=["Fixture"]), api_bases=("http://localhost:8000", "https://example.test"))
+    hosts = []
+    def receive(request):
+        hosts.append(request.url.host)
+        if len(hosts) == 1:
+            raise httpx.ReadTimeout("reply lost", request=request)
+        return httpx.Response(200, json={"ok": True, "deduped": 1})
+    msg = web_capture.WhatsAppCaptureMessage("Fixture", "Tenant", "Both working", None, 1700000000, "fixture")
+    with httpx.Client(transport=httpx.MockTransport(receive)) as client:
+        with pytest.raises(RuntimeError, match="reply lost"):
+            web_capture._post_messages(client, config, [msg])
+        assert hosts == ["localhost"]
+        assert web_capture._post_messages(client, config, [msg])["deduped"] == 1
+        assert hosts == ["localhost", "localhost"]
+
+
+def test_replayed_immutable_export_skips_model_and_sheet_until_evidence_changes(client, monkeypatch):
+    from packages.db import MessageDecision
+
+    monkeypatch.setenv("SOURCE_OBSERVATIONS_REQUIRED", "1")
+    process = Mock(return_value="review")
+    sync = Mock()
+    monkeypatch.setattr("apps.api.routers.ingest.enqueue_process_message", process)
+    monkeypatch.setattr("apps.api.routers.ingest.enqueue_full_resync", sync)
+    body = "The west lobby call button is working."
+    item = {"chat_name":"455 Tenants","text":body,"sender":"Test resident","ts_epoch":1700000000}
+    with get_session() as s:
+        s.add(RawMessage(message_id="reviewed-export", chat_name="455 Tenants", sender="Test resident",
+                         sender_hash=sender_hash("Test resident"), text=body, ts_epoch=1700000000, source="zip_import"))
+        s.flush()
+        s.add(MessageDecision(message_id="reviewed-export", chosen_source="audited_source_observation", is_issue=False))
+        s.commit()
+    def replay():
+        response = client.post("/ingest/whatsapp_web_batch", json={"items":[item]}, headers=auth_headers())
+        assert response.status_code == 200
+        return response.json()["reprocessed"]
+    assert replay() == replay() == 0
+    process.assert_not_called()
+    sync.assert_not_called()
+    item["attachments"] = build_attachment_manifest(items=[{"kind":"image","label":"photo"}])
+    assert replay() == 1
+    assert replay() == 0
+    process.assert_called_once_with("reviewed-export", sync_sheets=False)
+    sync.assert_called_once()
 
 
 def test_transient_message_without_timestamp_is_not_a_second_capture():

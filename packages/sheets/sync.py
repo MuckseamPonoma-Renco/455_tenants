@@ -3550,14 +3550,30 @@ def _public_proof_cell(incident: Incident | None, raw_map: dict[str, RawMessage]
     return ""
 
 
-def sync_public_updates_to_sheets(*, record_lineage: bool = True):
+def sync_public_updates_to_sheets(*, record_lineage: bool = True, verified_additions: dict[str, str] | None = None):
+    from packages.sheets.verified_additions import public_writer
+    from contextlib import nullcontext
+
+    # Audit renderers supply a fake service and never write to Google.
+    with public_writer() if record_lineage or verified_additions is not None else nullcontext():
+        return _sync_public_updates(record_lineage=record_lineage, verified_additions=verified_additions)
+
+
+def _sync_public_updates(*, record_lineage: bool, verified_additions: dict[str, str] | None):
+    from packages.sheets import verified_additions as additive
     from packages.incident import source_observation as observations
     svc = _service()
     sheet_id = _public_sheet_id()
     tab = _public_updates_tab()
-    _set_spreadsheet_title(svc, sheet_id, PUBLIC_WORKBOOK_TITLE)
-    _ensure_tab_exists(svc, sheet_id, tab, rename_single_existing=True)
-    _hide_stale_public_qa_tabs(svc, sheet_id, active_tab=tab)
+    live_before = None
+    if verified_additions is None:
+        _set_spreadsheet_title(svc, sheet_id, PUBLIC_WORKBOOK_TITLE)
+        _ensure_tab_exists(svc, sheet_id, tab, rename_single_existing=True)
+        _hide_stale_public_qa_tabs(svc, sheet_id, active_tab=tab)
+    else:
+        if not observations.required():
+            raise ValueError("Partial publication requires verified source observations")
+        live_before = additive.read_grid(svc, sheet_id, tab)
 
     allowed_chat_names = _allowed_public_chat_names()
     now_epoch = int(datetime.now(tz=timezone.utc).timestamp())
@@ -3685,6 +3701,13 @@ def sync_public_updates_to_sheets(*, record_lineage: bool = True):
         lineage=publication_lineage,
         filing_jobs_by_id=filing_jobs_by_id,
     )
+    if live_before is not None:
+        matched = additive.matching_review_ids(verified_additions, raw_map, decision_map)
+        update_rows, added = additive.eligible_rows(live_before, update_rows, publication_lineage, matched)
+        if not added:
+            return {"added": 0}
+        included = {additive.cells(row) for row in update_rows}
+        publication_lineage = [item for item in publication_lineage if additive.cells(item["row"]) in included]
     if observations.required():
         # Counts describe the actual published source updates, including
         # reports that the historical incident classifier had dropped.
@@ -3771,6 +3794,11 @@ def sync_public_updates_to_sheets(*, record_lineage: bool = True):
         values.append(["", "No 311 cases yet", "", "", "", "", "Verified 311 case activity will appear here automatically when a filing exists.", "", "", ""])
 
     values = public_log_values(values)
+    if live_before is not None:
+        expected = [additive.cells(row) for row in values]
+        additive.verify_layout_before_write(live_before, expected)
+        if additive.read_grid(svc, sheet_id, tab) != live_before:
+            raise RuntimeError("Tenant Log changed during partial publication")
     _unmerge_tab_range(svc, sheet_id, tab, row_count=len(values), column_count=PUBLIC_LAYOUT_COLUMNS)
     _replace_tab_values(svc, sheet_id, tab, values, value_input_option="USER_ENTERED")
     _apply_tab_layout(
@@ -3790,11 +3818,15 @@ def sync_public_updates_to_sheets(*, record_lineage: bool = True):
             "header_rows": [4, 12, incidents_header_row, case_watch_header_row],
         },
     )
-    _clear_legacy_public_update_tabs(svc, sheet_id)
+    if live_before is None:
+        _clear_legacy_public_update_tabs(svc, sheet_id)
+    elif additive.read_grid(svc, sheet_id, tab) != expected:
+        raise RuntimeError("Partial Tenant Log readback failed")
     if record_lineage and publication_lineage:
         from packages.sheets.source_contract import save_publication_lineage
         save_publication_lineage(publication_lineage)
-
+    if live_before is not None:
+        return {"added": added, "readback_verified": True}
 
 
 def sync_incidents_to_sheets():

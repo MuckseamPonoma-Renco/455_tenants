@@ -422,6 +422,32 @@ PY
     return 0
   fi
 
+  if [[ "$name" == "nyc311_filing" ]]; then
+    local parsed
+    parsed="$("$(mac_service_runtime_python)" - "$LOCAL_BODY_FILE" <<'PYTHON'
+import json
+import sys
+try:
+    payload = json.load(open(sys.argv[1]))
+except (OSError, ValueError):
+    payload = {}
+filing = payload.get('nyc311_filing') or {}
+if payload.get('auto_file_enabled') is False:
+    print('false\tnot_configured\tautomatic filing disabled')
+elif filing.get('has_error') is False:
+    print('true\thealthy\tNo outstanding filing failures in the latest outcome receipt')
+else:
+    print('true\tattention\tNew filing state=' + str(filing.get('state', 'unverified'))
+          + '; exhausted=' + str(filing.get('exhausted')) + '; adapter=' + str((filing.get('adapter') or {}).get('reason', 'unverified')))
+PYTHON
+)"
+    IFS=$'\t' read -r configured state reason <<<"$parsed"
+    reason="$(sanitize_field "$reason")"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "$name" "$configured" "$launchd_loaded" "$pid" "$pid_source" "$running" "$state" "$needs_repair" "$reason"
+    return 0
+  fi
+
   if [[ "$name" == "nyc311_session" ]]; then
     local parsed
     parsed="$("$(mac_service_runtime_python)" - "$LOCAL_BODY_FILE" <<'PY'
@@ -762,6 +788,7 @@ collect_statuses() {
   service_status_row automation >>"$STATUS_FILE"
   service_status_row message_pipeline >>"$STATUS_FILE"
   service_status_row nyc311_session >>"$STATUS_FILE"
+  service_status_row nyc311_filing >>"$STATUS_FILE"
   service_status_row nyc311_status >>"$STATUS_FILE"
   service_status_row public_records >>"$STATUS_FILE"
   service_status_row chat_export_sync >>"$STATUS_FILE"

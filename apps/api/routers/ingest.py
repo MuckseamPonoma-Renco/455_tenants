@@ -24,6 +24,7 @@ from packages.tasker_capture import (
 from packages.timeutil import epoch_to_iso, parse_ts_to_epoch
 from packages.whatsapp.attachments import merge_attachment_manifests, strip_reply_context_from_text
 from packages.whatsapp.export import parse_export_path
+from packages.whatsapp.archive_witness import competing_witness_ids, preserve_distinct_witness
 from packages.whatsapp.identity import archive_timestamp_alias_matches, iter_physical_message_identities
 
 router = APIRouter()
@@ -156,9 +157,11 @@ def _store_capture_payload(
         text=prepared['text'],
         ts_epoch=prepared['ts_epoch'],
         sources=CROSS_SOURCE_DUPLICATE_SOURCES,
+        sender=prepared["sender"],
     )
     if export_duplicate:
         previous_source = export_duplicate.source
+        previous_attachments = export_duplicate.attachments
         _promote_live_capture_over_export(
             export_duplicate,
             prepared,
@@ -166,7 +169,13 @@ def _store_capture_payload(
             incoming_attachments=payload.attachments,
         )
         prepared['message_id'] = export_duplicate.message_id
-        prepared['reprocess'] = True
+        # In immutable-source mode a replay of an already stored export message
+        # adds no evidence. A retry must not run inference and publish it again.
+        prepared['reprocess'] = (
+            previous_source != export_duplicate.source
+            or previous_attachments != export_duplicate.attachments
+            or session.get(MessageDecision, export_duplicate.message_id) is None
+        )
         prepared['promoted_from_source'] = previous_source
         return prepared, False
 
@@ -331,6 +340,7 @@ async def ingest_export(file: UploadFile = File(...), authorization: str | None 
     scheduled_ids = set()
     resumed = 0
     identities = list(iter_physical_message_identities(parsed))
+    strict_witness = competing_witness_ids(identities)
     export_message_ids = {identity.message_id for identity in identities}
     with get_session() as session:
         for identity in identities:
@@ -369,6 +379,8 @@ async def ingest_export(file: UploadFile = File(...), authorization: str | None 
                         text=msg.text,
                         ts_epoch=ts_epoch,
                         sources=LIVE_CAPTURE_SOURCES,
+                        sender=msg.sender,
+                        require_same_witness=mid in strict_witness,
                     )
             if duplicate:
                 deduped += 1
@@ -386,7 +398,7 @@ async def ingest_export(file: UploadFile = File(...), authorization: str | None 
                 ts_iso=msg.ts_iso,
                 ts_epoch=ts_epoch,
                 text=msg.text,
-                attachments=msg.attachments,
+                attachments=preserve_distinct_witness(msg.attachments) if mid in strict_witness else msg.attachments,
                 source='export',
             ))
             inserted += 1

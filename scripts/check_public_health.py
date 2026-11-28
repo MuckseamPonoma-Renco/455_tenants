@@ -98,6 +98,11 @@ def validate_health(
             if session.get('state') != 'ready' or session.get('has_error') is not False:
                 failures.append('NYC311 session requires attention: ' + str(session.get('state', 'unknown')))
 
+        filing = payload.get('nyc311_filing') or {}
+        details['nyc311_filing_state'] = filing.get('state', 'missing')
+        if filing.get('has_error') is not False:
+            failures.append('NYC311 new filings need attention: ' + str(filing.get('state', 'missing')))
+
     storage = payload.get('storage')
     if not isinstance(storage, dict):
         failures.append('host storage health is missing')
