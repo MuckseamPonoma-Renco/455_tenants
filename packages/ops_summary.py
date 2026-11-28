@@ -8,7 +8,8 @@ from sqlalchemy import func, select
 
 from packages.db import FilingJob, Incident, RawMessage, ServiceRequestCase
 from packages.llm.openai_client import llm_enabled
-from packages.timeutil import normalize_timestamp, parse_ts_to_epoch
+from packages.timeutil import normalize_timestamp
+from packages.nyc311 import reconciliation_review
 from packages.nyc311.session_health import public_status as public_session_status
 
 
@@ -114,17 +115,9 @@ def build_ops_summary(session) -> dict[str, Any]:
     }
     for job in jobs:
         job_counts[job.state] = job_counts.get(job.state, 0) + 1
-    try:
-        stale_submission_minutes = max(1, int(os.environ.get('CLAIM_STALE_MINUTES', '30')))
-    except ValueError:
-        stale_submission_minutes = 30
-    submission_cutoff = int((_now() - timedelta(minutes=stale_submission_minutes)).timestamp())
-    stale_submitting = sum(
-        job.state == 'submitting'
-        and (parse_ts_to_epoch(job.updated_at or job.claimed_at) or 0) <= submission_cutoff
-        for job in jobs
-    )
-    reconciliation_needed = job_counts.get('submission_unknown', 0) + stale_submitting
+    reconciliation = reconciliation_review.counts(session, jobs, _now())
+    reconciliation_needed = reconciliation["unreviewed_reconciliation"]
+    reviewed_unconfirmed = reconciliation["reviewed_unconfirmed"]
 
     repeated_cutoff = int((_now() - timedelta(days=30)).timestamp())
     recent_elevator_count = session.scalar(
@@ -223,6 +216,14 @@ def build_ops_summary(session) -> dict[str, Any]:
             'detail': 'Inspect the confirmation evidence and reconcile the service-request number; do not reset or refile an uncertain submission.',
         })
 
+    if reviewed_unconfirmed:
+        alerts.append({
+            'level': 'info',
+            'code': '311_reviewed_unconfirmed',
+            'title': 'Reviewed 311 attempts still lack a confirmed receipt',
+            'detail': f'{reviewed_unconfirmed} reviewed attempt(s) remain held. Record a verified receipt if one becomes available.',
+        })
+
     if recent_elevator_count >= 3:
         alerts.append({
             'level': 'warning',
@@ -281,7 +282,9 @@ def build_ops_summary(session) -> dict[str, Any]:
         'filing_jobs_submitting': int(job_counts.get('submitting', 0)),
         'filing_jobs_submission_unknown': int(job_counts.get('submission_unknown', 0)),
         'filing_jobs_awaiting_human_verification': int(job_counts.get('awaiting_human_verification', 0)),
-        'filing_jobs_receipt_reconciliation_needed': int(reconciliation_needed),
+        'filing_jobs_receipt_reconciliation_needed': reconciliation['awaiting_reconciliation'],
+        'filing_jobs_unreviewed_reconciliation': reconciliation_needed,
+        'filing_jobs_reviewed_unconfirmed': reviewed_unconfirmed,
         'service_requests_total': int(case_count),
         'recent_elevator_incidents_30d': int(recent_elevator_count),
         'llm_enabled': _has_llm(),

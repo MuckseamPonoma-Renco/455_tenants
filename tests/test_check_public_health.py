@@ -386,4 +386,16 @@ def test_saved_login_and_existing_case_monitoring_do_not_mask_failed_new_filing(
                    nyc311_status={'state':'ready','has_error':False,'total':80,'fresh':80},
                    nyc311_filing={'state':'filing_needs_attention','has_error':True,'failed':1,'exhausted':1})
     failures,_=validate_health(payload,now=dt.datetime(2026,7,20,2,0,tzinfo=dt.UTC),max_capture_age_seconds=600,max_automation_age_seconds=1200,max_import_age_seconds=3600)
-    assert failures == ['NYC311 new filings need attention: filing_needs_attention']
+    assert failures == ['NYC311 filing needs attention: filing_needs_attention']
+
+
+def test_reviewed_uncertain_receipt_remains_visible_without_attributing_it_to_a_new_failure():
+    payload = _payload()
+    payload.update(auto_file_enabled=True, nyc311_session={'configured':True,'state':'ready','has_error':False},
+                   nyc311_filing={'state':'reviewed_unconfirmed', 'has_error':False,
+                                  'awaiting_reconciliation':1,'reviewed_unconfirmed':1,'unreviewed_reconciliation':0})
+    failures, details = validate_health(payload, now=dt.datetime(2026, 7, 20, 2, 0, tzinfo=dt.UTC),
+            max_capture_age_seconds=600, max_automation_age_seconds=1200, max_import_age_seconds=3600)
+    assert failures == []
+    assert details['nyc311_awaiting_reconciliation'] == details['nyc311_reviewed_unconfirmed'] == 1
+    assert details['nyc311_unreviewed_reconciliation'] == 0

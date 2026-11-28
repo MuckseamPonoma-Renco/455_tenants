@@ -508,3 +508,71 @@ def test_export_retry_state_preserves_known_blockers_without_masking_other_failu
     assert sync["has_error"] is True
     assert sync["blocked_cloud_exports"] == 1
     assert audits == [True]
+
+
+def test_active_export_retry_uses_its_real_lock_and_abandoned_runs_do_not_pass(client, monkeypatch, tmp_path):
+    from packages.run_lock import try_file_lock
+    import os
+
+    path = tmp_path / "cloud-state.json"
+    lock_path = tmp_path / "chat-export-pipeline.lock"
+    monkeypatch.setenv("CLOUD_CHAT_EXPORT_SYNC_STATE_PATH", str(path))
+    monkeypatch.setenv("CLOUD_EXPORT_RECEIVER_URL", "https://exports.example.test")
+    monkeypatch.setenv("CLOUD_EXPORT_RECEIVER_PULL_TOKEN", "fixture-token")
+    monkeypatch.setenv("CHAT_EXPORT_SYNC_STATE_PATH", str(tmp_path / "icloud.json"))
+    key = "pending/current"
+    def health():
+        return client.get("/health").json()["chat_export_sync"]
+    with try_file_lock(lock_path) as acquired:
+        assert acquired
+        stamp = dt.datetime.now(dt.UTC)
+        receipt = {"key":key, "stages":{"processing":{"state":"running", "at":stamp.isoformat()},
+                                        "audit":{"state":"running", "at":stamp.isoformat()}}}
+        state = {"last_error":"one or more exports await automatic retry", "last_checked_at":stamp.isoformat(),
+                 "pending_export_keys":[key], "receipts":{key:receipt}}
+        path.write_text(json.dumps(state))
+        s = health()
+        assert (s["state"], s["has_error"], s["active_import"]) == ("processing", False, True)
+
+        state["pending_export_keys"].append("pending/other")
+        state["receipts"]["pending/other"] = {"key":"pending/other", "stages":{"processing":{"state":"error"}}}
+        path.write_text(json.dumps(state))
+        s = health()
+        assert (s["state"], s["has_error"], s["active_import"]) == ("processing_error", True, True)
+        with monkeypatch.context() as patch:
+            patch.setattr(health_router, "_utcnow", lambda: stamp + dt.timedelta(hours=2))
+            s = health()
+            assert s["state"] == "stale" and s["has_error"] and not s.get("active_import")
+    # PID text remains after unlock. An unrelated new review owner cannot
+    # authenticate the abandoned run either.
+    assert health()["active_import"] is False
+    with try_file_lock(lock_path):
+        later = stamp.timestamp() + 1
+        os.utime(lock_path, (later, later))
+        assert health()["active_import"] is False
+
+
+def test_retry_audit_replaces_the_previous_attempt_error_before_slow_work(monkeypatch, tmp_path):
+    import scripts.sync_cloud_chat_export_inbox as sync
+
+    p = tmp_path / "cloud.json"
+    p.write_text(json.dumps({"last_error":"old receiver failure"}))
+    staged = tmp_path / "report.txt"
+    staged.write_text("fixture")
+    record = {"key":"pending/fixture", "filename":"report.txt", "size_bytes":7,
+              "uploaded_at":dt.datetime.now(dt.UTC).isoformat()}
+    monkeypatch.setattr(sync, "completed_receipts", lambda *args: [])
+    monkeypatch.setattr(sync, "pending_exports", lambda *args, **kwargs: [record])
+    monkeypatch.setattr(sync, "download_export", lambda *args, **kwargs: staged)
+    mid = []
+    def audit(*args, **kwargs):
+        state = json.loads(p.read_text())
+        mid.append((state["last_error"], state["receipts"][record["key"]]["stages"]["audit"]["state"]))
+        raise sync.ModelReviewIncompleteError({"llm_review_retry":{"error":"invalid_model_output"}})
+    monkeypatch.setattr(sync, "run_import_and_audit", audit)
+    with pytest.raises(sync.ModelReviewIncompleteError):
+        sync.run_once(sync.ReceiverConfig("https://exports.example.test", "fixture"),
+                      state_path=p, dest_dir=tmp_path, retry_state_path=tmp_path/"retry.json",
+                      client=object(), force=True)
+    assert mid == [("", "running")]
+    assert json.loads(p.read_text())["last_error"]

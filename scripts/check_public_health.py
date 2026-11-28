@@ -100,8 +100,11 @@ def validate_health(
 
         filing = payload.get('nyc311_filing') or {}
         details['nyc311_filing_state'] = filing.get('state', 'missing')
+        details['nyc311_awaiting_reconciliation'] = filing.get('awaiting_reconciliation')
+        details['nyc311_reviewed_unconfirmed'] = filing.get('reviewed_unconfirmed')
+        details['nyc311_unreviewed_reconciliation'] = filing.get('unreviewed_reconciliation')
         if filing.get('has_error') is not False:
-            failures.append('NYC311 new filings need attention: ' + str(filing.get('state', 'missing')))
+            failures.append('NYC311 filing needs attention: ' + str(filing.get('state', 'missing')))
 
     storage = payload.get('storage')
     if not isinstance(storage, dict):

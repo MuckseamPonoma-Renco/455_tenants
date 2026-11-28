@@ -327,7 +327,8 @@ if checked_at:
 
 latest_export = sync.get("latest_export")
 source = str(latest_export.get("source") or "") if isinstance(latest_export, dict) else ""
-print(json.dumps({"action": str(sync.get("state") or "unknown"), "source": source, "age_seconds": age_seconds}, sort_keys=True))
+print(json.dumps({"action": str(sync.get("state") or "unknown"), "source": source,
+                  "active_import": sync.get("active_import") is True, "age_seconds": age_seconds}, sort_keys=True))
 PY
 }
 
@@ -434,6 +435,8 @@ except (OSError, ValueError):
 filing = payload.get('nyc311_filing') or {}
 if payload.get('auto_file_enabled') is False:
     print('false\tnot_configured\tautomatic filing disabled')
+elif filing.get('state') == 'reviewed_unconfirmed' and filing.get('has_error') is False:
+    print('true\thealthy\t311 worker ready; reviewed attempts still awaiting a confirmed city receipt: ' + str(filing['reviewed_unconfirmed']))
 elif filing.get('has_error') is False:
     print('true\thealthy\tNo outstanding filing failures in the latest outcome receipt')
 else:
@@ -521,7 +524,7 @@ PY
       needs_repair="true"
       reason="chat-export-sync LaunchAgent is not loaded"
     else
-      local probe parsed action source
+      local probe parsed action source active_import
       if probe="$(chat_export_sync_probe 2>&1)"; then
         parsed="$(printf '%s' "$probe" | "$(mac_service_runtime_python)" -c '
 import json
@@ -531,9 +534,10 @@ try:
     payload = json.load(sys.stdin)
 except Exception:
     payload = {}
-print("\t".join((str(payload.get("action") or ""), str(payload.get("source") or ""))))
+print("\t".join((str(payload.get("action") or ""), "true" if payload.get("active_import") is True else "false",
+                 str(payload.get("source") or ""))))
 ' 2>/dev/null || true)"
-        IFS=$'\t' read -r action source <<<"$parsed"
+        IFS=$'\t' read -r action active_import source <<<"$parsed"
         case "$action" in
           ready|no_export)
             state="healthy"
@@ -559,6 +563,10 @@ print("\t".join((str(payload.get("action") or ""), str(payload.get("source") or 
             state="unhealthy"
             needs_repair="true"
             reason="chat-export pipeline action=${action} source=${source:-unknown source}"
+            if [[ "$active_import" == "true" ]]; then
+              needs_repair="false"
+              reason="$reason; active import owns the pipeline"
+            fi
             ;;
           *)
             state="unhealthy"

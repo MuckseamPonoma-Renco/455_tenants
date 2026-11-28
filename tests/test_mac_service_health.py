@@ -80,6 +80,7 @@ def _service_row(tmp_path, *, database, running, service="api", heartbeat_age=0)
     source = (Path(__file__).resolve().parents[1] / "scripts" / "check_mac_services.sh").read_text()
     database_parser = source.split("refresh_database_health() {", 1)[1].split("\nrefresh_automation_freshness()", 1)[0]
     automation_parser = source.split("refresh_automation_freshness() {", 1)[1].split("\nrefresh_storage_health()", 1)[0]
+    export_probe = source.split("chat_export_sync_probe() {", 1)[1].split("\ncloud_export_receiver_probe()", 1)[0]
     status_function = source.split("service_status_row() {", 1)[1].split("\ncollect_statuses()", 1)[0]
     payload = tmp_path / "health.json"
     payload.write_text(json.dumps({
@@ -110,6 +111,7 @@ sanitize_field() { printf '%s\n' "$1"; }
 """
     shell += "\nrefresh_database_health() {" + database_parser
     shell += "\nrefresh_automation_freshness() {" + automation_parser
+    shell += "\nchat_export_sync_probe() {" + export_probe
     shell += "\nservice_status_row() {" + status_function
     shell += '\nrefresh_database_health\nrefresh_automation_freshness\nservice_status_row "$MOCK_SERVICE"\n'
 
@@ -119,3 +121,17 @@ sanitize_field() { printf '%s\n' "$1"; }
     )
 
     return result.stdout.strip().split("\t")
+
+
+@pytest.mark.parametrize(("action", "active", "expected_state", "expected_repair"), [
+    ("processing", True, "pending", "false"),
+    ("processing_error", True, "unhealthy", "false"),
+    ("processing_error", False, "unhealthy", "true"),
+    ("stale", False, "unhealthy", "true"),
+])
+def test_export_watchdog_keeps_an_active_owner_even_if_another_export_failed(
+    tmp_path, action, active, expected_state, expected_repair
+):
+    export = {"state": action, "active_import": active, "latest_export": {"source": "cloud_receiver"}}
+    row = _service_row(tmp_path, database={"chat_export_sync": export}, running="true", service="chat_export_sync")
+    assert row[6:8] == [expected_state, expected_repair]
