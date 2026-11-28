@@ -435,6 +435,8 @@ except (OSError, ValueError):
 filing = payload.get('nyc311_filing') or {}
 if payload.get('auto_file_enabled') is False:
     print('false\tnot_configured\tautomatic filing disabled')
+elif filing.get('state') == 'reviewed_unconfirmed' and filing.get('has_error') is False:
+    print('true\thealthy\t311 worker ready; reviewed attempts still awaiting a confirmed city receipt: ' + str(filing['reviewed_unconfirmed']))
 elif filing.get('has_error') is False:
     print('true\thealthy\tNo outstanding filing failures in the latest outcome receipt')
 else:

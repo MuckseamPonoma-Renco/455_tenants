@@ -7,7 +7,7 @@ from sqlalchemy import and_, func, select
 
 from packages.automation_status import read_automation_status, write_automation_status
 from packages.db import FilingJob, ServiceRequestCase
-from packages.nyc311 import form_contract
+from packages.nyc311 import form_contract, reconciliation_review
 
 
 def _path():
@@ -17,8 +17,10 @@ def _path():
 
 def snapshot(session):
     cap = max(1, int(os.environ.get("AUTO_FILE_MAX_PORTAL_ATTEMPTS", "3")))
-    overdue = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
+    now = datetime.now(timezone.utc)
+    overdue = (now - timedelta(minutes=30)).isoformat()
     state = FilingJob.state
+    channels = FilingJob.filing_channel.in_(("portal_playwright", "portal_playwright_pilot"))
     def count(predicate):
         return func.count().filter(predicate)
     counts = dict(session.execute(select(
@@ -26,10 +28,11 @@ def snapshot(session):
         count(state == "failed").label("failed"),
         count(and_(state == "failed", FilingJob.attempts >= cap)).label("exhausted"),
         count(state == "blocked_portal").label("blocked_adapter"),
-        count(state.in_(("submitting", "submission_unknown"))).label("awaiting_reconciliation"),
         count(state == "awaiting_human_verification").label("needs_human"),
         count(and_(state.in_(("pending", "claimed")), FilingJob.created_at < overdue)).label("overdue"),
-    ).where(FilingJob.filing_channel.in_(("portal_playwright", "portal_playwright_pilot")))).mappings().one())
+    ).where(channels)).mappings().one())
+    held = session.scalars(select(FilingJob).where(channels, state.in_(("submitting", "submission_unknown"))))
+    counts.update(reconciliation_review.counts(session, held, now))
     counts["last_receipt_at"] = session.scalar(select(func.max(ServiceRequestCase.submitted_at)).join(
         FilingJob, FilingJob.job_id == ServiceRequestCase.filing_job_id
     ).where(FilingJob.filing_channel.in_(("portal_playwright", "portal_playwright_pilot")), FilingJob.state == "submitted"))
@@ -45,14 +48,21 @@ def public_status():
     except (KeyError, TypeError, ValueError):
         age = -1
     state = "observed"
-    if not 0 <= age < max(1800, 2 * int(os.environ.get("AUTOMATION_FILING_IDLE_SECONDS", "900"))):
+    total = data.get("awaiting_reconciliation")
+    reviewed = data.get("reviewed_unconfirmed", 0)
+    valid_counts = type(total) is int and type(reviewed) is int and 0 <= reviewed <= total
+    unresolved = total - reviewed if valid_counts else None
+    if not valid_counts or not 0 <= age < max(1800, 2 * int(os.environ.get("AUTOMATION_FILING_IDLE_SECONDS", "900"))):
         state = "unverified"
     elif data.get("failed") or data.get("blocked_adapter") or data.get("overdue") or data.get("needs_human"):
         state = "filing_needs_attention"
     elif adapter["state"] != "entry_verified":
         state = "adapter_" + str(adapter["state"])
-    elif data.get("awaiting_reconciliation"):
+    elif unresolved:
         state = "reconciliation_required"
-    return {"state": state, "has_error": state != "observed", "adapter": adapter,
+    elif reviewed:
+        state = "reviewed_unconfirmed"
+    return {"state": state, "has_error": state not in {"observed", "reviewed_unconfirmed"}, "adapter": adapter,
+            "reviewed_unconfirmed": reviewed if valid_counts else None, "unreviewed_reconciliation": unresolved,
             **{k: data.get(k) for k in ("pending", "failed", "exhausted", "blocked_adapter", "overdue",
-               "needs_human", "awaiting_reconciliation", "last_receipt_at", "updated_at")}}
+               "needs_human", "awaiting_reconciliation", "submitting_in_progress", "last_receipt_at", "updated_at")}}
