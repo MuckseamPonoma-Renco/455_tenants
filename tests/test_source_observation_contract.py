@@ -168,6 +168,42 @@ def test_audible_reply_uses_quoted_parent_before_incidental_conversation(parent_
     assert (anchor["message_id"] if anchor else None) == expected
 
 
+@pytest.mark.parametrize("parent", [
+    "The elevator is working. Can you hear the piano being moved upstairs?",
+    "Is the north elevator working, and is the piano moving?",
+    "Is the north elevator working?",
+])
+def test_audible_rule_never_turns_a_reviewed_unrelated_reply_into_an_elevator_report(parent):
+    from packages.llm.classifier import _normalized_output
+
+    body = "I hear it moving."
+    proposal = dict(is_issue=False, signal_type="discussion", category="other", asset=None,
+                    event_type="non_issue", severity=1, confidence=90, title="Discussion",
+                    summary="", refers_to_open_incident=False, close_incident=False, needs_review=False,
+                    observation=dict(include=False, category="other", asset=None, state="discussion",
+                                     time_scope="current", certainty="stated", source_quote=body,
+                                     public_summary="", needs_review=False, context_message_ids=["question"]))
+    context = [{"message_id":"question", "text":parent, "ts_epoch":900, "source_sha256":facts.source_hash(parent)},
+               {"target_metadata":{"epoch":940}}]
+    decision = _normalized_output(proposal, message_text=body, context_rows=context)
+    assert not decision["is_issue"]
+    assert decision["observation"]["publication"] == "excluded"
+
+
+@pytest.mark.parametrize(("parent", "expect_match"), [
+    ("Has anyone seen the south lift in the last fifteen minutes working?", True),
+    ("Is either elevator in service?", True),
+    ("The elevator is working. Can you hear the piano upstairs?", False),
+    ("Is the north elevator working, and is the pump moving?", False),
+])
+def test_only_a_complete_car_service_question_can_identify_an_unnamed_sound(parent, expect_match):
+    from packages.incident.elevator_movement import acoustic_context
+
+    context = [{"message_id":"question", "text":parent, "ts_epoch":900, "source_sha256":facts.source_hash(parent)},
+               {"target_metadata":{"epoch":940}}]
+    assert (acoustic_context("I hear it moving.", context) is not None) == expect_match
+
+
 @pytest.mark.parametrize('side,floor', [('North', '17'), ('South', '8')])
 def test_observed_floor_difficulty_is_retained_but_not_filed(side, floor):
     text = f"I haven’t caught the {side} elevator on {floor} in days. Does anyone know if it’s just not stopping there?"

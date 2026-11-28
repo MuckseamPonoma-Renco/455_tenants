@@ -2,6 +2,15 @@
 import re
 
 
+_CAR = r"(?:(?:the|either|both)\s+)?(?:(?:north|south)\s+)?(?:elevators?|lifts?)"
+_STATUS = r"(?:working|running|operating|in service|down|out)"
+_INTERVAL = r"(?:\s+in the (?:last|past) (?:\d{1,2}|five|ten|fifteen|twenty|thirty) minutes?)?"
+_SERVICE_QUESTION = re.compile(
+    rf"(?:(?:is|are|was|were)\s+{_CAR}\s+{_STATUS}{_INTERVAL}|"
+    rf"has anyone seen\s+{_CAR}{_INTERVAL}\s+{_STATUS}{_INTERVAL})[?!\s]*", re.I
+)
+
+
 def acoustic_context(text: str, context_rows: list[dict]) -> dict | None:
     if not re.fullmatch(r"\s*I\s+hear\s+(?:one|it)\s+moving[.!\s]*", text, re.I):
         return None
@@ -32,10 +41,11 @@ def acoustic_context(text: str, context_rows: list[dict]) -> dict | None:
             r"washing machines?|moving cars?|garbage compactors?)\b", body, re.I
         ):
             return None
-        if re.search(r"\b(?:elevators?|lifts?)\b", body, re.I) and re.search(
-            r"\b(?:work(?:s|ing)?|operating|running|moving|in service|down|out)\b", body, re.I
-        ):
+        if _SERVICE_QUESTION.fullmatch(body):
             return row
+        # A mixed remark mentioning a lift cannot establish what moved.
+        if re.search(r"\b(?:elevators?|lifts?)\b", body, re.I):
+            return None
         if (position == 0 or "?" in body) and not followup_question.fullmatch(body):
             return None
     return None

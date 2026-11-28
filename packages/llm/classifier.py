@@ -43,7 +43,10 @@ def _normalized_output(out: dict | None, *, message_text: str = '', context_rows
     observation = proposal.pop('observation', None) if isinstance(proposal, dict) else None
     result = validate(proposal)
     if observation is not None or observations.required():
-        anchor = acoustic_context(message_text, context_rows or []) if isinstance(observation, dict) else None
+        anchor = None
+        if (isinstance(observation, dict) and result["category"] == "elevator"
+                and observation.get("category") == "elevator" and observation.get("include") is True):
+            anchor = acoustic_context(message_text, context_rows or [])
         if anchor is not None:
             # Keep the returned provider interpretation distinct from the narrower source evidence.
             result["source_rule"] = {"method": "audible_elevator_movement", "provider_observation": observation}
