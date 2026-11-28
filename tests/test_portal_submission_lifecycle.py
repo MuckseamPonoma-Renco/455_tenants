@@ -61,6 +61,88 @@ def test_explicit_human_resume_revalidates_and_persists_one_receipt(client, monk
         assert session.query(ServiceRequestCase).count() == 1
 
 
+@pytest.mark.parametrize("receipt_returned", [True, False])
+def test_repeated_human_wait_uses_one_claim_until_final_click(client, monkeypatch, receipt_returned):
+    job_id = _seed_job()
+    monkeypatch.setenv("AUTO_FILE_MAX_PORTAL_ATTEMPTS", "3")
+    with get_session() as session:
+        session.get(FilingJob, job_id).attempts = 2  # Earlier actual portal failures.
+        session.commit()
+
+    visits = []
+    clicks = []
+    def visit(_payload, *, headless, before_submit, **kwargs):
+        visits.append(headless)
+        if len(visits) < 4:
+            raise PortalHumanVerificationRequired(reason="captcha")
+        assert before_submit()
+        with get_session() as session:
+            assert session.get(FilingJob, job_id).state == "submitting"
+        clicks.append(job_id)
+        if receipt_returned:
+            return _receipt()
+        raise PortalSubmissionUncertain("No numbered receipt")
+
+    monkeypatch.setattr(portal_worker, "submit_elevator_complaint", visit)
+    resume = dict(headless=False, resume_human_job_id=job_id,
+                  human_verification_timeout_seconds=300, verify_lookup=False)
+    for options in ({"verify_lookup": False}, resume, resume):
+        result = portal_worker.run_portal_filing_once(**options)
+        assert result["state"] == "awaiting_human_verification"
+        assert portal_worker.run_portal_filing_once(verify_lookup=False)["job"] is None
+        with get_session() as session:
+            assert session.get(FilingJob, job_id).attempts == 3
+            assert session.query(ServiceRequestCase).count() == 0
+        assert not clicks
+    portal_worker.run_portal_filing_once(**resume)
+    assert visits == [True, False, False, False] and clicks == [job_id]
+    with get_session() as session:
+        job = session.get(FilingJob, job_id)
+        assert job.state == ("submitted" if receipt_returned else "submission_unknown")
+        assert job.attempts == 3
+        assert session.query(ServiceRequestCase).count() == int(receipt_returned)
+    assert portal_worker.run_portal_filing_once(**resume)["error"] == "job_not_awaiting_human_verification"
+    assert portal_worker.run_portal_filing_once(verify_lookup=False)["job"] is None
+    assert clicks == [job_id]
+
+
+def test_deferred_human_resume_does_not_spend_or_refund_a_claim(client, monkeypatch):
+    job_id = _seed_job()
+    with get_session() as session:
+        job = session.get(FilingJob, job_id)
+        job.state, job.attempts, job.last_error = "awaiting_human_verification", 3, "Human verification needed"
+        session.commit()
+
+    def queue_busy(session, **scope):
+        job = session.get(FilingJob, job_id)
+        assert (job.state, job.attempts) == ("pending", 2)
+        return None, 0
+
+    monkeypatch.setattr(portal_worker, "claim_next_job", queue_busy)
+    result = portal_worker.run_portal_filing_once(headless=False, resume_human_job_id=job_id,
+                                                  human_verification_timeout_seconds=300)
+    assert result["error"] == "human_verification_resume_deferred"
+    with get_session() as session:
+        job = session.get(FilingJob, job_id)
+        assert (job.state, job.attempts, job.last_error) == ("awaiting_human_verification", 3, "Human verification needed")
+
+
+@pytest.mark.parametrize("notes,completed", [("final submit armed", None), ("", "2026-11-01T00:00:00Z")])
+def test_inconsistent_human_hold_does_not_refund_or_rearm(client, monkeypatch, notes, completed):
+    job_id = _seed_job()
+    with get_session() as session:
+        job = session.get(FilingJob, job_id)
+        job.state, job.notes, job.completed_at, job.attempts = "awaiting_human_verification", notes, completed, 3
+        session.commit()
+    monkeypatch.setattr(portal_worker, "submit_elevator_complaint", lambda *a, **kw: pytest.fail("Unexpected portal visit"))
+    result = portal_worker.run_portal_filing_once(headless=False, resume_human_job_id=job_id,
+                                                  human_verification_timeout_seconds=300)
+    assert result["error"] == "job_not_awaiting_human_verification"
+    with get_session() as session:
+        job = session.get(FilingJob, job_id)
+        assert (job.state, job.attempts, job.completed_at, job.notes) == ("awaiting_human_verification", 3, completed, notes)
+
+
 def test_uncertain_submission_retains_post_click_evidence(client, monkeypatch):
     job_id = _seed_job()
     def submit(_payload, *, before_submit, **kwargs):
@@ -307,3 +389,74 @@ def test_manual_receipt_arriving_during_portal_review_cancels_without_refiling(c
         assert session.get(FilingJob, job_id).state == "skipped"
         assert session.query(ServiceRequestCase).one().service_request_number == "311-12345678"
         assert claim_next_job(session)[0] is None
+
+
+def test_known_entry_migration_blocks_before_submit_and_stops_repeat_attempts(client, monkeypatch):
+    from packages.nyc311 import form_contract
+    job_id = _seed_job()
+    calls = []
+    def drift(*args, **kwargs):
+        calls.append(1)
+        raise form_contract.PortalContractBlocked('review_and_receipt_unverified')
+    monkeypatch.setattr(portal_worker, "submit_elevator_complaint", drift)
+    first = portal_worker.run_portal_filing_once(verify_lookup=False)
+    assert first['state'] == 'blocked_portal' and not first['ok']
+    assert not form_contract._path().exists()  # A per-job hold does not disable the form globally.
+    second = portal_worker.run_portal_filing_once(verify_lookup=False)
+    assert second['ok'] and second['job'] is None
+    assert len(calls) == 1
+    with get_session() as session:
+        job = session.get(FilingJob, job_id)
+        assert job.attempts == 1 and job.last_error.startswith(form_contract.ADAPTER_REVISION)
+        assert not job.claimed_at and not job.completed_at
+        assert session.query(ServiceRequestCase).count() == 0
+
+
+@pytest.mark.parametrize("state,attempts", [("failed",3),("submission_unknown",1),("submitting",1),("claimed",1),("skipped",0),("submitted",1)])
+def test_offline_form_preview_cannot_replay_historical_or_uncertain_job(client, state, attempts):
+    from packages.nyc311.planner import assisted_preview_payload
+    job_id = _seed_job()
+    with get_session() as session:
+        job = session.get(FilingJob, job_id)
+        job.state = state; job.attempts = attempts
+        session.commit()
+        with pytest.raises(ValueError):
+            assisted_preview_payload(session, job_id)
+        session.expire_all()
+        assert session.get(FilingJob, job_id).state == state
+
+
+def test_filing_outcomes_expose_missing_and_exhausted_jobs_even_with_session_and_old_cases_ready(client, monkeypatch):
+    from packages.nyc311 import filing_health, form_contract
+    job_id = _seed_job()
+    with get_session() as session:
+        job = session.get(FilingJob, job_id)
+        job.state = 'failed'; job.attempts = 3; job.last_error = 'fixture private contact and location'
+        session.commit()
+        filing_health.snapshot(session)
+    form_contract.save({'state':'blocked','reason':'review_and_receipt_unverified','form':form_contract.NEW_FORM})
+    payload = client.get('/health').json()['nyc311_filing']
+    assert payload['has_error'] and payload['state']=='filing_needs_attention'
+    assert payload['failed'] == payload['exhausted'] == 1
+    assert payload['awaiting_reconciliation'] == 0 and payload['last_receipt_at'] is None
+    assert payload['adapter']['reason'] == 'review_and_receipt_unverified'
+    assert 'private contact' not in str(payload)
+
+
+@pytest.mark.parametrize('missing_fence', [True, False])
+def test_unfenced_receipt_or_cross_job_receipt_is_quarantined(client, monkeypatch, missing_fence):
+    job_id = _seed_job()
+    if not missing_fence:
+        with get_session() as session:
+            session.add(ServiceRequestCase(service_request_number='311-77778888', source='manual_chat'))
+            session.commit()
+    def submit(_payload, *, before_submit, **kwargs):
+        if not missing_fence:
+            assert before_submit() is True
+        return _receipt()
+    monkeypatch.setattr(portal_worker, "submit_elevator_complaint", submit)
+    assert portal_worker.run_portal_filing_once(verify_lookup=False)['state'] == 'submission_unknown'
+    with get_session() as session:
+        assert session.get(FilingJob, job_id).state == 'submission_unknown'
+        assert session.query(ServiceRequestCase).count() == (0 if missing_fence else 1)
+        assert session.query(ServiceRequestCase).filter_by(filing_job_id=job_id).count() == 0

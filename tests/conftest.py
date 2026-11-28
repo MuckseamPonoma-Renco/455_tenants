@@ -53,5 +53,7 @@ def client():
 
 @pytest.fixture(autouse=True)
 def isolated_model_provider_receipts(monkeypatch,tmp_path):
+    monkeypatch.setenv('NYC311_FORM_HEALTH_PATH',str(tmp_path/'form-health.json'))
+    monkeypatch.setenv('NYC311_FILING_HEALTH_PATH',str(tmp_path/'filing-health.json'))
     monkeypatch.setenv('LLM_PROVIDER_HEALTH_PATH',str(tmp_path/'provider-health.json'))
 os.environ['AUTO_FILE_MAX_INCIDENT_AGE_HOURS'] = '0'

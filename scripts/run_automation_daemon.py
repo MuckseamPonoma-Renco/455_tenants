@@ -23,8 +23,9 @@ from packages.automation_status import (
     watchdog_result_ok,
     write_automation_status,
 )
+from packages.db import get_session
 from packages.nyc311.portal_worker import run_portal_filing_once, release_verified_sign_in_holds
-from packages.nyc311 import session_health
+from packages.nyc311 import session_health, form_contract, filing_health
 from packages.worker_jobs import full_resync_sheets, process_pending_messages, resync_replacement_watchdog, sync_311_statuses
 from packages.worker_jobs import retry_failed_model_reviews
 from packages.llm.openai_client import llm_enabled
@@ -114,6 +115,11 @@ def _run_watchdog_step(*, poll_seconds: int, interval_seconds: int) -> dict:
             {"step": "replacement watchdog sync", "error": "Incomplete source or Sheet sync", "source_errors": result.get("source_errors"), "sheet_errors": result.get("sheet_errors", 0)},
         )
     return result
+
+
+def _refresh_filing_snapshot():
+    with get_session() as session:
+        return filing_health.snapshot(session)
 
 
 def _watchdog_next_delay(result: object, interval_seconds: int) -> int:
@@ -288,6 +294,7 @@ def main() -> None:
         did_work = False
         try:
             if next_session_check_at is not None and time.monotonic() >= next_session_check_at:
+                _run_step('NYC311 public form contract', form_contract.refresh_if_due)
                 auth = _run_work_step('NYC311 session check', session_health.check_saved_session, poll_seconds=poll_seconds)
                 if auth and auth.get('state') == 'ready':
                     _run_step('resume verified sign-in holds', release_verified_sign_in_holds)
@@ -317,6 +324,7 @@ def main() -> None:
                     filing_delay_seconds = max(5, min(poll_seconds, between_jobs_seconds or poll_seconds))
                     if processed < burst_size and between_jobs_seconds:
                         time.sleep(between_jobs_seconds)
+                _run_step('new filing outcome snapshot', _refresh_filing_snapshot)
                 next_filing_poll_at = time.monotonic() + filing_delay_seconds
 
             now = time.monotonic()

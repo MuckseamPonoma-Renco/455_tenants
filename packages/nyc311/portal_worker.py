@@ -13,13 +13,16 @@ from packages.nyc311.planner import (
     SUBMISSION_UNCERTAIN_JOB_STATES,
     claim_next_job,
     claimed_filing_job_is_current,
+    live_source_hold,
     now_iso,
     recover_cancelled_filing_job,
+    skip_if_already_owned,
+    try_filing_lock,
 )
 from packages.nyc311.portal import PortalHumanVerificationRequired, PortalSubmissionCancelled, PortalSubmissionUncertain, lookup_service_request_status, submit_elevator_complaint
 from packages.nyc311.tracker import apply_portal_lookup_status, create_case_from_filing_job
 from packages.worker_jobs import _safe_sync_sheets
-from packages.nyc311 import session_health
+from packages.nyc311 import form_contract, session_health
 
 
 def release_verified_sign_in_holds() -> int:
@@ -63,6 +66,35 @@ def _append_note(existing: str | None, extra: str) -> str:
     return f"{existing[:available]} | {extra}" if available else extra
 
 
+def _release_before_click(job, reason):
+    """Return one reserved claim to the pending queue inside the caller's transaction."""
+    job.state = "pending"
+    job.claimed_at = None
+    job.attempts = max(0, int(job.attempts or 0) - 1)
+    job.last_error = reason
+    job.updated_at = now_iso()
+
+
+def _defer_for_unresolved_source(session, job):
+    hold = live_source_hold(session, json.loads(job.payload_json or "{}"))
+    if not hold:
+        return False
+    _release_before_click(job, "Filing source hold: " + hold)
+    session.commit()
+    return True
+
+
+def _owns_final_submission(session, job):
+    if not try_filing_lock(session):
+        _release_before_click(job, "Filing queue busy before final submission")
+        session.commit()
+        return False
+    if skip_if_already_owned(session, job):
+        session.commit()
+        return False
+    return True
+
+
 def _begin_submission(
     job_id: int,
     *,
@@ -77,6 +109,8 @@ def _begin_submission(
             return False
         if incident_ids is not None and job.incident_id not in incident_ids:
             return False
+        if job.state != "claimed" or _defer_for_unresolved_source(session, job):
+            return False
         incident = None
         if job.incident_id:
             incident = session.scalar(select(Incident).where(Incident.incident_id == job.incident_id).with_for_update())
@@ -84,9 +118,14 @@ def _begin_submission(
             return False
         if incident_validator is not None and (incident is None or not incident_validator(session, incident)):
             return False
+        if before_submit is None and not _owns_final_submission(session, job):
+            return False
         if before_submit is not None:
             try:
                 if before_submit() is not True:
+                    return False
+                if (_defer_for_unresolved_source(session, job) or not claimed_filing_job_is_current(session, job)
+                        or not _owns_final_submission(session, job)):
                     return False
             except Exception:
                 return False
@@ -167,10 +206,12 @@ def run_portal_filing_once(
         resumed = None
         if resume_human_job_id is not None:
             resumed = session.scalar(select(FilingJob).where(FilingJob.job_id == resume_human_job_id).with_for_update())
-            if resumed is None or resumed.state != "awaiting_human_verification":
+            if (resumed is None or resumed.state != "awaiting_human_verification"
+                    or resumed.completed_at or "final submit armed" in (resumed.notes or "")):
                 return {"ok": False, "job": None, "error": "job_not_awaiting_human_verification"}
-            resumed.state = "pending"
-            resumed.claimed_at = None
+            # A verification hold is recorded only before the final fence. Return
+            # that claim, then re-claim this exact job under the normal limits.
+            _release_before_click(resumed, None)
             scope["incident_ids"] = frozenset({resumed.incident_id})
             session.flush()
         job, skipped = claim_next_job(session, **scope)
@@ -199,6 +240,18 @@ def run_portal_filing_once(
         )
         if not submission.service_request_number:
             raise RuntimeError("Portal submission finished without a service request number")
+    except form_contract.PortalContractBlocked as exc:
+        with get_session() as session:
+            job = session.scalar(select(FilingJob).where(FilingJob.job_id == job_id).with_for_update())
+            if job is not None and job.state == "claimed":
+                job.state = "blocked_portal"
+                job.updated_at = now_iso()
+                job.last_error = str(exc)
+                job.claimed_at = None
+                session.commit()
+            state = job.state if job is not None else "missing"
+        _audit("PORTAL_FILING_ADAPTER_BLOCKED", job_id, {"reason": exc.reason, "revision": form_contract.ADAPTER_REVISION})
+        return {"ok": False, "job": job_meta, "state": state, "reason": exc.reason}
     except PortalHumanVerificationRequired as exc:
         with get_session() as session:
             job = session.scalar(select(FilingJob).where(FilingJob.job_id == job_id).with_for_update())
@@ -248,6 +301,13 @@ def run_portal_filing_once(
                 job.notes = _append_note(job.notes, f"review={submission.review_screenshot_path}")
             if submission.confirmation_screenshot_path:
                 job.notes = _append_note(job.notes, f"confirmation={submission.confirmation_screenshot_path}")
+            if job.state != "submitting":
+                raise PortalSubmissionUncertain("Receipt returned without committed final-submit fence")
+            prior = session.scalar(select(ServiceRequestCase).where(
+                ServiceRequestCase.service_request_number == submission.service_request_number
+            ).with_for_update())
+            if prior is not None and prior.filing_job_id != job_id:
+                raise PortalSubmissionUncertain("City receipt already belongs to another or unlinked case")
             create_case_from_filing_job(session, job=job, sr_number=submission.service_request_number)
             session.commit()
     except Exception as exc:

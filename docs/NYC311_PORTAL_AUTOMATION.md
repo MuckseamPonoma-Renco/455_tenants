@@ -101,9 +101,19 @@ explicitly resume one eligible held job with:
   --headful --resume-human-job JOB_ID --human-verification-wait-seconds 300
 ```
 
-This waits for the user to complete any visible challenge, revalidates the current
-incident and exact payload, and then submits. It refuses uncertain or completed
-jobs. Authentication does not guarantee that the city will omit CAPTCHA.
+Run the command as a separate process when someone is at the Mac. It returns
+the held pre-submit claim to the attempt budget, revalidates eligibility and
+reserves a new claim for that exact job. If the verification wait expires,
+the job stays held for another explicit resume. Earlier failures still count.
+A completed verification permits one final click after the worker checks the
+current incident and exact payload. An uncertain or completed job cannot resume.
+
+The background worker fills eligible reports and submits automatically when
+NYC311 enables its final control. For a challenge, show the **filled Review
+window** in the Mac worker’s signed-in browser. The Codex in-app browser has a
+separate NYC.ID session. If using that browser for a handoff, confirm the first
+window is closed before starting another draft, and reconcile any possible
+submission first.
 
 ## Run the filing worker once
 
@@ -157,3 +167,35 @@ discard an entire batch's progress.
 - The confirmation page does not always render the SR number in visible text; the worker falls back to the `View Details or Subscribe for Updates` link and extracts `srnum=...` from that URL.
 - `/mobile/filings/{job_id}/preview`, `/claim_next`, `/submitted`, and `/failed` define the normal filing lifecycle. `/approve` remains only for legacy/manual compatibility.
 - `/api/summary` uses `ready_for_portal_worker` for queued work and `filing_attention_needed` when failed work needs inspection.
+
+### November 2026 DOB elevator form
+
+The ordinary automatic worker handles the redesigned four-step DOB elevator
+form. The first eligible job follows the same path as every later job. With
+automatic filing enabled, the worker validates the tenant source and checks
+for a competing request, signs in with its saved session and verifies the
+complaint details, date, address and anonymity on Review. Immediately before
+the one submission click it rechecks the job and its evidence and commits the
+submission fence. A visible city challenge pauses that job for the person to
+complete. Other eligible complaints can continue.
+
+The worker records a case when the city's new summary displays a unique new
+service-request number, either labeled on that page or in its official
+details link. If confirmation is ambiguous or the connection fails after
+the click, the job goes to receipt reconciliation and cannot be retried
+automatically.
+
+The non-submitting diagnostic commands remain available:
+
+- `scripts/run_311_portal_worker.py --check-form` reads the current public entry.
+- `--rehearse-form` exercises the public interface offline with synthetic inputs.
+- `--review-job JOB_ID` opens a genuine, current job through signed-in Review,
+  saves private evidence and closes before submission.
+
+Unauthenticated health exposes only aggregate job counts, an observation
+timestamp, a prior receipt timestamp and the current form gate in
+`nyc311_filing`. The filing worker's periodic scan refreshes this cached
+snapshot. Outstanding failures, exhausted attempts, pending human verification,
+overdue jobs, adapter holds and outstanding reconciliation get a separate
+filing health signal. Operators investigate individual jobs through the private
+queue. A sign-in check or tracking existing cases cannot clear this signal.

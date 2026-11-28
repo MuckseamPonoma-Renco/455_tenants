@@ -17,7 +17,9 @@ from datetime import datetime, timezone
 from sqlalchemy import func, or_, select
 
 from packages.db import FilingJob, Incident, MessageDecision, RawMessage, ServiceRequestCase, get_session
+from packages.incident import source_observation as observations
 from packages.incident.rules import classify_rules
+from packages.nyc311 import form_contract, session_health
 from packages.nyc311.planner import (
     ACTIONABLE_ELEVATOR_EVENTS,
     REFRESHABLE_JOB_STATES,
@@ -118,13 +120,20 @@ def reviewed_condition_snapshot(
     final = _json_object(decision.final_json)
     model = final if decision.chosen_source in {"review", "review_rule_state"} else _json_object(decision.llm_json)
     rules = classify_rules(raw.text or "")
+    recognized_source = decision.chosen_source in SAFE_SOURCES
+    if observations.required():
+        # Reuse the Mac's exact, current, source-bound evidence. An archive-only
+        # source, a historical adjudication or a superseded outage cannot file.
+        recognized_source = decision.chosen_source == "source_observation" and observations.filing_evidence(
+            session, incident, max_age_hours=24, preferred_message_id=raw.message_id
+        ) is not None
     if (
         raw.ts_epoch != incident.last_ts_epoch
         or not _current_epoch(raw.ts_epoch, now)
         or not raw.text
         or " ".join((raw.chat_name or "").split()).casefold() not in _target_chats()
         or decision.incident_id != incident.incident_id
-        or decision.chosen_source not in SAFE_SOURCES
+        or not recognized_source
         or decision.is_issue is not True
         or decision.category != "elevator"
         or decision.event_type not in ACTIONABLE_ELEVATOR_EVENTS
@@ -201,6 +210,20 @@ def reviewed_condition_snapshot(
     return hashlib.sha256(json.dumps(evidence, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _runner_hold_reason() -> str | None:
+    # A hosted runner has no access to the Mac's saved login. Leave the
+    # shared pending job available for the Mac without consuming an attempt.
+    if session_health.session_state_path().is_file() or (
+        (os.environ.get("311_EMAIL") or os.environ.get("NYC311_EMAIL"))
+        and (os.environ.get("311_PASSWORD") or os.environ.get("NYC311_PASSWORD"))
+    ):
+        return None
+    entry = form_contract.refresh_if_due()
+    if entry.get("state") != "entry_verified":
+        return "form_unverified"
+    return None if entry.get("form") == form_contract.LEGACY_FORM else "runner_login_required"
+
+
 def run_current_filings(*, max_jobs: int = 2, before_submit: Callable[[], bool] | None = None) -> dict[str, object]:
     """Prepare and file at most two scoped jobs; return no tenant/job payloads."""
     summary = {"ok": True, "submitted": 0, "lookup_verified": 0, "empty": 0, "blocked": 0}
@@ -250,6 +273,9 @@ def run_current_filings(*, max_jobs: int = 2, before_submit: Callable[[], bool] 
 
         if not snapshots:
             summary["empty"] = 1
+        elif hold := _runner_hold_reason():
+            summary["blocked"] += len(snapshots)
+            summary["reason"] = hold
         else:
             for _ in range(max(1, min(2, max_jobs))):
                 result = run_portal_filing_once(

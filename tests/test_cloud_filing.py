@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from packages.db import FilingJob, Incident, MessageDecision, RawMessage, get_session
 from packages.nyc311 import cloud_filing, portal_worker
+from packages.nyc311.cloud_filing import _runner_hold_reason
 from packages.nyc311.planner import claim_next_job, ensure_filing_job_for_incident
 from packages.nyc311.portal import PortalSubmissionCancelled, PortalSubmissionResult
 
@@ -23,6 +24,7 @@ def _choice(**changes):
 
 @pytest.fixture(autouse=True)
 def _safe_environment(monkeypatch):
+    monkeypatch.setattr(cloud_filing, "_runner_hold_reason", lambda: None)
     monkeypatch.setenv("PUBLIC_UPDATES_CHAT_NAMES", "455 Tenants")
     monkeypatch.setenv("AUTO_FILE_MAX_INCIDENT_AGE_HOURS", "0")
 
@@ -273,3 +275,84 @@ def test_blocked_candidates_are_not_reported_as_successfully_empty(client, monke
     assert result["ok"] is False and result["blocked"] == 1
     with get_session() as session:
         assert session.scalar(select(FilingJob).where(FilingJob.incident_id == incident_id)) is None
+
+
+def test_hosted_runner_with_no_login_leaves_shared_job_pending(client, monkeypatch):
+    incident_id, _, job_id = _seed(create_job=True)
+    monkeypatch.setattr(cloud_filing, "_runner_hold_reason", lambda: "runner_login_required")
+    monkeypatch.setattr(portal_worker, "submit_elevator_complaint", lambda *a, **k: pytest.fail("no hosted session"))
+    result = cloud_filing.run_current_filings()
+    assert result["ok"] is False and result["reason"] == "runner_login_required"
+    with get_session() as session:
+        job = session.get(FilingJob, job_id)
+        assert (job.incident_id, job.state, job.attempts) == (incident_id, "pending", 0)
+
+
+@pytest.mark.parametrize(("outcome", "expected_state", "clicks"), [
+    ("receipt", "submitted", 1), ("receipt_lost", "submission_unknown", 1),
+    ("verification", "awaiting_human_verification", 0), ("new_upload", "pending", 0),
+    ("source_changed", "pending", 0),
+])
+def test_cloud_source_bound_final_fence(client, monkeypatch, outcome, expected_state, clicks):
+    from packages.db import ServiceRequestCase
+    from packages.incident import source_observation as facts
+    from packages.nyc311 import portal
+
+    monkeypatch.setenv("SOURCE_OBSERVATIONS_REQUIRED", "1")
+    incident_id, mid, _ = _seed()
+    with get_session() as session:
+        raw = session.get(RawMessage, mid)
+        raw.source = "whatsapp_web"
+        observation = facts.bind(dict(include=True, category="elevator", asset="elevator_south",
+                                      state="outage", time_scope="current", certainty="stated", source_quote=raw.text,
+                                      public_summary=raw.text, needs_review=False, context_message_ids=[]), raw.text)
+        assert observation["review_status"] == "completed"
+        decision = session.get(MessageDecision, mid)
+        decision.chosen_source = "source_observation"
+        decision.final_json = json.dumps({**_choice(), "observation": observation})
+        session.commit()
+    assert _snapshot(incident_id)
+    clicked = []
+    def submit(payload, *, before_submit, **kwargs):
+        assert payload["source_evidence"]["message_id"] == mid
+        if outcome == "verification":
+            raise portal.PortalHumanVerificationRequired()
+        if outcome == "source_changed":
+            with get_session() as session:
+                session.get(RawMessage, mid).text = "The south elevator works."
+                session.commit()
+        if not before_submit():
+            raise portal.PortalSubmissionCancelled("Source or upload changed before the final click")
+        clicked.append(mid)
+        if outcome == "receipt_lost":
+            raise portal.PortalSubmissionUncertain("No city confirmation was returned")
+        return _receipt()
+    monkeypatch.setattr(portal_worker, "submit_elevator_complaint", submit)
+    monkeypatch.setattr(portal_worker, "lookup_service_request_status", lambda *a, **k: {"error": "fixture"})
+    cloud_filing.run_current_filings(max_jobs=1, before_submit=lambda: outcome != "new_upload")
+    with get_session() as session:
+        job = session.query(FilingJob).one()
+        assert job.state == expected_state
+        assert session.query(ServiceRequestCase).count() == int(outcome == "receipt")
+    if outcome in {"receipt", "receipt_lost", "verification"}:
+        cloud_filing.run_current_filings(max_jobs=1, before_submit=lambda: True)
+    assert len(clicked) == clicks
+
+@pytest.mark.parametrize(("family", "expected"), [
+    (cloud_filing.form_contract.NEW_FORM, "runner_login_required"),
+    (cloud_filing.form_contract.LEGACY_FORM, None),
+    (None, "form_unverified"),
+])
+def test_runner_auth_preflight_preserves_legacy_anonymous_path(monkeypatch, tmp_path, family, expected):
+    for key in ("311_EMAIL", "NYC311_EMAIL", "311_PASSWORD", "NYC311_PASSWORD"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("NYC311_SESSION_STATE_PATH", str(tmp_path / "no-session"))
+    monkeypatch.setattr(cloud_filing.form_contract, "refresh_if_due",
+                        lambda: {"form": family, "state": "entry_verified" if family else "unavailable"})
+    assert _runner_hold_reason() == expected
+    if family == cloud_filing.form_contract.NEW_FORM:
+        # A username alone is not a configured authenticated route.
+        monkeypatch.setenv("NYC311_EMAIL", "fixture@example.test")
+        assert _runner_hold_reason() == expected
+        monkeypatch.setenv("NYC311_PASSWORD", "fixture")
+        assert _runner_hold_reason() is None

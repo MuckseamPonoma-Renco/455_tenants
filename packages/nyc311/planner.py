@@ -16,12 +16,13 @@ from packages.incident.reconcile import (
     repair_unbounded_elevator_restore_attachments,
 )
 from packages.nyc311.drafts import build_filing_draft
+from packages.nyc311.filing_identity import FilingIdentity, filing_identity
 
 
 ACTIONABLE_ELEVATOR_EVENTS = {"outage", "still_out", "new_issue"}
 SUBMISSION_UNCERTAIN_JOB_STATES = frozenset({"submitting", "submission_unknown"})
-EQUIVALENT_JOB_STATES = frozenset({"awaiting_approval", "approved", "pending", "claimed", "submitted", "awaiting_human_verification"}) | SUBMISSION_UNCERTAIN_JOB_STATES
-CLAIM_BLOCKING_EQUIVALENT_JOB_STATES = frozenset({"claimed", "submitted", "awaiting_human_verification"}) | SUBMISSION_UNCERTAIN_JOB_STATES
+EQUIVALENT_JOB_STATES = frozenset({"awaiting_approval", "approved", "pending", "claimed", "submitted", "awaiting_human_verification", "blocked_portal"}) | SUBMISSION_UNCERTAIN_JOB_STATES
+CLAIM_BLOCKING_EQUIVALENT_JOB_STATES = frozenset({"claimed", "submitted", "awaiting_human_verification", "blocked_portal"}) | SUBMISSION_UNCERTAIN_JOB_STATES
 PRE_SUBMISSION_JOB_STATES = frozenset({"awaiting_approval", "approved", "pending", "claimed", "failed", "awaiting_human_verification"})
 REFRESHABLE_JOB_STATES = frozenset({"awaiting_approval", "approved", "pending", "failed"})
 FILING_APPROVAL_PHRASE = "APPROVED \u2014 GO LIVE"
@@ -215,54 +216,24 @@ def _dedupe_key(inc: Incident) -> str:
     return f"311:{inc.incident_id}"
 
 
-def _normalized_filing_text(value: object) -> str:
-    return " ".join(str(value or "").casefold().split())
-
-
-def _filing_signature(
-    complaint_type: str | None,
-    form_target: str | None,
-    payload_json: str | None,
-) -> tuple[str, str, str, str, str] | None:
-    try:
-        payload = json.loads(payload_json or "{}")
-    except (TypeError, ValueError):
-        return None
-    if not isinstance(payload, dict):
-        return None
-    incident = payload.get("incident")
-    asset = incident.get("asset") if isinstance(incident, dict) else ""
-    start_ts = _parse_iso(incident.get("start_ts")) if isinstance(incident, dict) else None
-    description = _normalized_filing_text(payload.get("description"))
-    if not description:
-        return None
-    return (
-        _normalized_filing_text(complaint_type),
-        _normalized_filing_text(form_target),
-        _normalized_filing_text(asset),
-        description,
-        str(int(start_ts.timestamp()) // 900) if start_ts else "",
-    )
-
-
-def _job_filing_signature(job: FilingJob) -> tuple[str, str, str, str, str] | None:
-    return _filing_signature(job.complaint_type, job.form_target, job.payload_json)
+def _job_filing_identity(job: FilingJob) -> FilingIdentity | None:
+    return filing_identity(job.complaint_type, job.form_target, job.payload_json)
 
 
 def _equivalent_job_blocks_filing(
     job: FilingJob,
     *,
-    signature: tuple[str, str, str, str, str],
+    has_event_identity: bool,
     now: datetime,
 ) -> bool:
-    if job.state in {"awaiting_approval", "approved", "pending", "claimed", "awaiting_human_verification"} | SUBMISSION_UNCERTAIN_JOB_STATES:
+    if job.state in {"awaiting_approval", "approved", "pending", "claimed", "awaiting_human_verification", "blocked_portal"} | SUBMISSION_UNCERTAIN_JOB_STATES:
         return True
     if job.state != "submitted":
         return False
 
-    # A matching observed-event bucket means the same event was already filed,
+    # A matched source or dated observation identifies the filed event,
     # even if a weekly export reaches the system days later.
-    if signature[-1]:
+    if has_event_identity:
         return True
 
     duplicate_window_minutes = _env_int("AUTO_FILE_EQUIVALENT_DUPLICATE_MINUTES", 180)
@@ -276,7 +247,7 @@ def _equivalent_job_blocks_filing(
 
 def _find_equivalent_filing_job(
     session,
-    signature: tuple[str, str, str, str, str] | None,
+    signature: FilingIdentity | None,
     *,
     states: frozenset[str],
     exclude: FilingJob | None = None,
@@ -299,9 +270,11 @@ def _find_equivalent_filing_job(
         if identity in seen:
             continue
         seen.add(identity)
-        if _job_filing_signature(candidate) != signature:
+        prior = _job_filing_identity(candidate)
+        if prior is None or not signature.matches(prior):
             continue
-        if _equivalent_job_blocks_filing(candidate, signature=signature, now=now):
+        same_primary = bool(signature.primary and signature.primary == prior.primary)
+        if _equivalent_job_blocks_filing(candidate, has_event_identity=signature.observed is not None or same_primary, now=now):
             return candidate
     return None
 
@@ -362,6 +335,64 @@ def _claimed_payload_sha256(job: FilingJob) -> str:
 def claimed_filing_job_is_current(session, job: FilingJob) -> bool:
     if job.state != "claimed" or _claimed_payload_sha256(job) != _payload_sha256(job):
         return False
+    return _filing_payload_is_current(session, job)
+
+
+def live_source_hold(session, payload: dict) -> str | None:
+    """An unresolved local source cannot corroborate or clear an active outage."""
+    from packages.incident import source_observation as observations
+    if not observations.required():
+        return None
+    evidence = payload.get("source_evidence") or {}
+    raw = session.get(RawMessage, evidence["message_id"]) if evidence.get("message_id") else None
+    age = datetime.now(timezone.utc).timestamp() - raw.ts_epoch if raw and raw.ts_epoch else None
+    if (age is None or not 0 <= age <= 86400 or not observations.source_can_file(raw)
+            or evidence.get("source_sha256") != observations.source_hash(raw.text or "")):
+        return "unverified or stale filing source"
+    since = raw.ts_epoch // 60 * 60
+    later = session.execute(
+        select(RawMessage, MessageDecision)
+        .outerjoin(MessageDecision, MessageDecision.message_id == RawMessage.message_id)
+        .where(observations.filing_source_scope(raw), RawMessage.message_id != raw.message_id,
+               RawMessage.ts_epoch >= since)
+    )
+    for other, decision in later:
+        if decision is None or decision.chosen_source in {"source_observation_pending", "incomplete_capture"}:
+            return "newer or same-minute tenant evidence awaiting review"
+        try:
+            final = json.loads(decision.final_json or "{}")
+        except (TypeError, ValueError):
+            return "newer or same-minute tenant evidence awaiting review"
+        if not isinstance(final, dict) or final.get("source_review_pending"):
+            return "newer or same-minute tenant evidence awaiting review"
+        if (decision.category == "elevator" and not final.get("alias_of")
+                and observations.from_decision(decision, other) is None):
+            return "newer or same-minute tenant evidence awaiting review"
+    return None
+
+
+def assisted_preview_payload(session, job_id: int) -> dict:
+    """Only a currently eligible, source-bound, known pre-submit job may be rehearsed."""
+    job = session.get(FilingJob, job_id)
+    eligible_state = job and (
+        (job.state == "pending" and job.attempts == 0)
+        or (job.state == "blocked_portal" and job.last_error and "final submit armed" not in (job.notes or ""))
+        or (job.state == "awaiting_human_verification" and
+            "no final submission click occurred" in (job.notes or "") and "final submit armed" not in (job.notes or ""))
+    )
+    if not eligible_state or job.claimed_at or job.completed_at or not _filing_payload_is_current(session, job):
+        raise ValueError("A current pending or explicit pre-submit adapter hold is required")
+    if _find_equivalent_filing_job(session, _job_filing_identity(job),
+                                   states=CLAIM_BLOCKING_EQUIVALENT_JOB_STATES, exclude=job):
+        raise ValueError("Another filing owns this evidence")
+    payload = json.loads(job.payload_json)
+    from packages.incident import source_observation as observations
+    if not observations.required() or live_source_hold(session, payload):
+        raise ValueError("Preview requires current, verified tenant evidence")
+    return payload
+
+
+def _filing_payload_is_current(session, job: FilingJob) -> bool:
     incident = session.get(Incident, job.incident_id) if job.incident_id else None
     if incident is None or not incident_is_auto_eligible(incident):
         return False
@@ -430,8 +461,30 @@ def _equivalent_job_note(job: FilingJob) -> str:
     return f"auto-skipped equivalent 311 filing job {reference} ({job.dedupe_key})"
 
 
+def skip_if_already_owned(session, job: FilingJob) -> bool:
+    prior = _find_equivalent_filing_job(session, _job_filing_identity(job),
+                                        states=CLAIM_BLOCKING_EQUIVALENT_JOB_STATES, exclude=job)
+    if prior is None:
+        return False
+    job.state = "skipped"
+    job.claimed_at = None
+    job.updated_at = now_iso()
+    job.notes = _append_job_note(job.notes, _equivalent_job_note(prior))
+    return True
+
+
+def try_filing_lock(session) -> bool:
+    """Serialize claim and final-evidence decisions across processes in PostgreSQL."""
+    return (session.get_bind().dialect.name != "postgresql"
+            or session.scalar(text("SELECT pg_try_advisory_xact_lock(4550311)")) is True)
+
+
+def _exhausted_failure(job: FilingJob) -> bool:
+    return job.state == "failed" and int(job.attempts or 0) >= max(1, _env_int("AUTO_FILE_MAX_PORTAL_ATTEMPTS", 3))
+
+
 def _retire_ineligible_job(job: FilingJob) -> bool:
-    if job.state not in PRE_SUBMISSION_JOB_STATES:
+    if job.state not in PRE_SUBMISSION_JOB_STATES or _exhausted_failure(job):
         return False
     job.state = "skipped"
     job.claimed_at = None
@@ -457,7 +510,7 @@ def retire_ineligible_filing_jobs(session, *, incident_ids: Collection[str] | No
 
 
 def _refresh_filing_job_draft(job: FilingJob, inc: Incident, draft, payload_json: str) -> FilingJob:
-    if job.state not in REFRESHABLE_JOB_STATES:
+    if job.state not in REFRESHABLE_JOB_STATES or _exhausted_failure(job):
         return job
     changed = any(
         (
@@ -584,7 +637,7 @@ def ensure_filing_job_for_incident(session, inc: Incident, *, trigger_message_id
     if existing_job is not None:
         if reopen:
             equivalent_job = _find_equivalent_filing_job(
-                session, _filing_signature(draft.complaint_type, draft.form_target, payload_json),
+                session, filing_identity(draft.complaint_type, draft.form_target, payload_json),
                 states=EQUIVALENT_JOB_STATES, exclude=existing_job,
             )
             if equivalent_job is not None:
@@ -602,7 +655,7 @@ def ensure_filing_job_for_incident(session, inc: Incident, *, trigger_message_id
 
     equivalent_job = _find_equivalent_filing_job(
         session,
-        _filing_signature(draft.complaint_type, draft.form_target, payload_json),
+        filing_identity(draft.complaint_type, draft.form_target, payload_json),
         states=EQUIVALENT_JOB_STATES,
     )
     created_at = now_iso()
@@ -666,12 +719,8 @@ def claim_next_job(
 ) -> tuple[FilingJob | None, int]:
     if incident_ids is not None and not incident_ids:
         return None, 0
-    if session.get_bind().dialect.name == "postgresql":
-        # Different incident IDs can still describe the same observed outage.
-        # Serialize claim decisions across Mac/cloud runners so the equivalent
-        # check sees the preceding committed claim, including scoped scans.
-        if session.scalar(text("SELECT pg_try_advisory_xact_lock(4550311)")) is not True:
-            return None, 0
+    if not try_filing_lock(session):
+        return None, 0
 
     def scoped(query):
         if incident_ids is not None:
@@ -691,6 +740,26 @@ def claim_next_job(
         note = "migrated from per-case approval to automatic filing"
         if note not in (row.notes or ""):
             row.notes = _append_job_note(row.notes, note)
+
+    # The old adapter stopped before entering complaint data and recorded
+    # this exact reason. Never reopen a failed, uncertain or previously armed job.
+    from packages.nyc311.form_contract import RETIRED_APPROVAL_HOLDS
+    former_holds = session.scalars(scoped(select(FilingJob).where(
+        FilingJob.state == "blocked_portal", FilingJob.last_error.in_(RETIRED_APPROVAL_HOLDS),
+        FilingJob.attempts.in_((0, 1)), FilingJob.claimed_at.is_(None), FilingJob.completed_at.is_(None),
+    ))).all()
+    for held in former_holds:
+        try:
+            assisted_preview_payload(session, held.job_id)
+        except ValueError:
+            continue
+        held.state = "pending"
+        held.attempts = 0
+        held.last_error = None
+        held.updated_at = now_iso()
+        held.notes = _append_job_note(held.notes, "restored a verified pre-submit form hold")
+    if former_holds:
+        session.flush()
 
     stale_after_min = _env_int("CLAIM_STALE_MINUTES", 30)
     requeued = False
@@ -748,16 +817,13 @@ def claim_next_job(
             skipped += 1
             continue
         _refresh_filing_job_draft(row, incident, draft, draft.payload_json())
-        equivalent_job = _find_equivalent_filing_job(
-            session,
-            _job_filing_signature(row),
-            states=CLAIM_BLOCKING_EQUIVALENT_JOB_STATES,
-            exclude=row,
-        )
-        if equivalent_job is not None:
-            row.state = "skipped"
-            row.updated_at = now_iso()
-            row.notes = _append_job_note(row.notes, _equivalent_job_note(equivalent_job))
+        hold = live_source_hold(session, draft.payload)
+        if hold:
+            row.last_error = "Filing source hold: " + hold
+            continue
+        if (row.last_error or "").startswith("Filing source hold: "):
+            row.last_error = None
+        if skip_if_already_owned(session, row):
             skipped += 1
             continue
         row.state = "claimed"

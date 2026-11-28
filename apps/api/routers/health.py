@@ -11,6 +11,7 @@ from fastapi import APIRouter
 from packages.automation_status import read_automation_status, watchdog_max_age_seconds, watchdog_source_receipts_complete
 from packages.db import database_is_ready
 from packages.llm.openai_client import llm_enabled
+from packages.nyc311.filing_health import public_status as public_filing_status
 from packages.nyc311.health import public_status as public_311_status
 from packages.nyc311.session_health import public_status as public_311_session
 from packages.whatsapp.status import read_capture_status
@@ -555,6 +556,7 @@ def health(check_database: bool = False):
         'automation': _public_automation_status(automation),
         'nyc311_status': public_311_status(),
         'nyc311_session': public_311_session(),
+        'nyc311_filing': public_filing_status(),
         'watchdog': watchdog,
         'chat_export_sync': _public_chat_export_sync_status(),
         'cloud_export_receiver': _public_cloud_export_receiver_status(),
