@@ -78,7 +78,7 @@ def test_modern_review_compares_each_labeled_value_with_its_source(chromium, tam
             'Would you like to stay anonymous?':'Yes, I want to stay anonymous'}
     weather_question = "Is this report related to the severe weather on 02/14/2024?"
     if tamper != "weather_missing":
-        question = weather_question.replace("11/26","11/27") if tamper == "weather_date" else weather_question
+        question = weather_question.replace("02/14/2024", "02/13/2024") if tamper == "weather_date" else weather_question
         rows[question] = "Yes" if tamper == "weather_answer" else "No/Unknown"
     if tamper and not tamper.startswith("weather_"):
         rows[tamper] = 'Changed during review'
