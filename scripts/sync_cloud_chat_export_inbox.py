@@ -1200,6 +1200,10 @@ def _run_once_unlocked(
             _set_receipt_stage(receipt, "download", "complete", at=downloaded_at)
             _set_receipt_stage(receipt, "processing", "running", at=downloaded_at)
             _set_receipt_stage(receipt, "audit", "running", at=downloaded_at)
+            # Listing and downloading succeeded for this attempt. Keep earlier
+            # failures on their own receipts, and keep any new failure this run.
+            if first_error is None:
+                state["last_error"] = ""
             _save_cloud_state(state_path, state)
             try:
                 audit = run_import_and_audit(staged, since=since)["audit_summary"]

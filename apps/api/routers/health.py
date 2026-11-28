@@ -392,6 +392,28 @@ def _cloud_receipt_context(
     return receipt, context, pending_statuses
 
 
+def _active_audit_owner(state: dict[str, Any], checked_at: str) -> bool | None:
+    """Return None for no running audit, or whether a matching writer actually owns it."""
+    from packages.run_lock import has_writer_since
+
+    checked = _parse_timestamp(checked_at)
+    now = _utcnow()
+    receipts = state.get('receipts') or {}
+    running = False
+    for key in state.get('pending_export_keys') or []:
+        receipt = receipts.get(key) if isinstance(receipts, dict) and isinstance(key, str) else None
+        stages = receipt.get('stages') if isinstance(receipt, dict) else None
+        audit = stages.get('audit') if isinstance(stages, dict) else None
+        if not isinstance(audit, dict) or audit.get('state') != 'running':
+            continue
+        running = True
+        started = _parse_timestamp(audit.get('at'))
+        if started is not None and checked is not None and checked <= started <= now:
+            path = _cloud_chat_export_sync_state_path().with_name('chat-export-pipeline.lock')
+            return has_writer_since(path, checked.timestamp())
+    return False if running else None
+
+
 def _public_chat_export_sync_status() -> dict[str, Any]:
     icloud_state, icloud_read_error = _read_json_object(_chat_export_sync_state_path())
     icloud_status = _public_icloud_chat_export_sync_status(icloud_state, icloud_read_error)
@@ -424,6 +446,12 @@ def _public_chat_export_sync_status() -> dict[str, Any]:
             'has_error': True,
             **receipt_context,
         }
+    active_import = _active_audit_owner(cloud_state, cloud_checked_at)
+    if active_import is not None:
+        receipt_context['active_import'] = active_import
+        if not active_import:
+            return {'state': 'processing_error', 'has_error': True, 'last_checked_at': cloud_checked_at,
+                    'last_processed_at': icloud_status.get('last_processed_at'), **receipt_context}
     hard_failure_states = (
         'acknowledgement_error',
         'audit_error',
@@ -432,6 +460,10 @@ def _public_chat_export_sync_status() -> dict[str, Any]:
         'sheet_readback_failed',
     )
     cloud_error = _text(cloud_state.get('last_error'))
+    # A previous backoff notice survives until run_once finishes. The live
+    # retry has superseded that notice; unrelated receipt errors still win.
+    if cloud_error == 'one or more exports await automatic retry' and receipt_context.get('active_import'):
+        cloud_error = None
     if cloud_error:
         latest_status = (
             str(receipt_context['latest_export']['status'])
@@ -490,7 +522,8 @@ def _public_chat_export_sync_status() -> dict[str, Any]:
     latest_export = receipt_context['latest_export']
     receipt_status = str(latest_export['status'])
     pending_failures = (*hard_failure_states, 'blocked_model_review')
-    status = next((candidate for candidate in pending_failures if candidate in pending_statuses), receipt_status)
+    default_status = 'processing' if receipt_context.get('active_import') else receipt_status
+    status = next((candidate for candidate in pending_failures if candidate in pending_statuses), default_status)
     if status == 'ready' and receipt_context['pending_cloud_exports']:
         status = 'pending_cloud_exports'
     processed_stage = receipt.get('stages', {}).get('processing', {}) if isinstance(receipt.get('stages'), dict) else {}
