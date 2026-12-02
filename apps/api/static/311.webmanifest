@@ -1,0 +1,11 @@
+{
+  "id": "/operator/311",
+  "name": "311 Alerts",
+  "short_name": "311 Alerts",
+  "start_url": "/operator/311",
+  "scope": "/operator/",
+  "display": "standalone",
+  "background_color": "#145952",
+  "theme_color": "#145952",
+  "icons": [{"src": "/operator/311-alerts.png", "sizes": "192x192", "type": "image/png"}]
+}

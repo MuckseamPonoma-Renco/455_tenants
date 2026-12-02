@@ -13,3 +13,4 @@ httpx>=0.28,<1
 tenacity>=9,<10
 pytest>=8.4,<9
 playwright>=1.58,<2
+pywebpush==2.1.2

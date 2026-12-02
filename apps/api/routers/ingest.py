@@ -158,6 +158,7 @@ def _store_capture_payload(
         ts_epoch=prepared['ts_epoch'],
         sources=CROSS_SOURCE_DUPLICATE_SOURCES,
         sender=prepared["sender"],
+        chat_name=prepared["chat_name"],
     )
     if export_duplicate:
         previous_source = export_duplicate.source
@@ -381,6 +382,7 @@ async def ingest_export(file: UploadFile = File(...), authorization: str | None 
                         sources=LIVE_CAPTURE_SOURCES,
                         sender=msg.sender,
                         require_same_witness=mid in strict_witness,
+                        chat_name=msg.chat_name,
                     )
             if duplicate:
                 deduped += 1

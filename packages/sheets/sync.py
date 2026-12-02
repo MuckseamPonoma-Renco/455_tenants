@@ -3609,9 +3609,14 @@ def _sync_public_updates(*, record_lineage: bool, verified_additions: dict[str, 
                 included=cast(func.coalesce(func.nullif(MessageDecision.final_json,''),'{}'),JSONB)['observation']['include'].as_boolean()
             else:
                 included=func.json_extract(func.coalesce(func.nullif(MessageDecision.final_json,''),'{}'),'$.observation.include')
-            decision_rows = session.query(MessageDecision).options(load_only(
+            columns = [
                 MessageDecision.message_id,MessageDecision.incident_id,MessageDecision.final_json,
-                MessageDecision.is_issue,MessageDecision.category,MessageDecision.event_type,MessageDecision.needs_review)).filter(or_(
+                MessageDecision.is_issue,MessageDecision.category,MessageDecision.event_type,MessageDecision.needs_review,
+            ]
+            if verified_additions is not None:
+                # The publication receipt is compared after this read transaction closes.
+                columns.extend((MessageDecision.chosen_source, MessageDecision.llm_json))
+            decision_rows = session.query(MessageDecision).options(load_only(*columns)).filter(or_(
                 MessageDecision.is_issue.is_(True),MessageDecision.needs_review.is_(True),included==True,
                 MessageDecision.message_id.in_(semantic_override_ids))).all()
         message_ids_by_incident: dict[str, list[str]] = {}

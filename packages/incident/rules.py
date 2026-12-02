@@ -73,9 +73,28 @@ FAILED_ELEVATOR_RESTORATION = re.compile(
     re.I,
 )
 
+# Keep the negative marker attached to the operating verb wherever it is
+# consumed (rules, model validation, and the final filing decision).
+_OPERATING = r"(?:working|running|operating|functioning|operational|in\s+service)"
+_WHEN = r"(?:at (?:the|this) moment|right now|today|anymore|at all|yet)"
+NEGATED_OPERATION = re.compile(
+    r"\b(?:not|never|(?:is|are|was|were)n['’]?t)\s+(?:(?:currently|yet|still)\s+)*"
+    + _OPERATING + r"\b", re.I
+)
+UNAVAILABLE_OPERATION = re.compile(
+    NEGATED_OPERATION.pattern + rf"(?=\s*(?:{_WHEN}\s*)?(?:$|[.!?,;]|\b(?:but|while)\b))", re.I
+)
+CURRENT_NAMED_OUTAGE = re.compile(
+    r"\s*(?:(?:good (?:morning|evening|afternoon)|hi(?: all| neighbors)?)[,!]\s*)?"
+    r"(?:the\s+)?(north|south)(?:\s+(?:elevator|lift))?\s+(?:(?:still|currently)\s+)?"
+    rf"(?:isn['’]t|(?:is\s+(?:(?:still|currently)\s+)?)?not)\s+"
+    rf"(?:(?:still|currently)\s+)?{_OPERATING}(?:\s+{_WHEN})?[.!\s]*", re.I
+)
+
 
 def elevator_restoration_text(text: str) -> str:
     clean = FAILED_ELEVATOR_RESTORATION.sub("", declarative_elevator_text(text))
+    clean = NEGATED_OPERATION.sub("", clean)
     clean = re.sub(r"\b(?:went|go(?:ing)?|got|travel(?:led|ed|ing)?|climb(?:ed|ing)?|headed|sent)\s+back\s+up\b|\bback\s+up\s+to\b", '', clean, flags=re.I)
     clean = re.sub(r"\b(?:not|never|isn['’]?t|wasn['’]?t|hasn['’]?t|haven['’]?t)\s+(?:(?:yet|been|being|currently)\s+)*(?:fixed|repaired|restored|working|functioning|operational)\b", '', clean, flags=re.I)
     return clean
@@ -205,7 +224,7 @@ FRONT_DESK_PHONE_WORKS = re.compile(
     re.I,
 )
 
-ASSET_AFFECTED_RE = r"(?:out(?:\s+of\s+(?:service|order))?|down|dead|broken|not\s+in\s+service|not\s+working|stuck|shutdown|shut\s*off)"
+ASSET_AFFECTED_RE = r"(?:out(?:\s+of\s+(?:service|order))?|down|dead|broken|unavailable|not\s+in\s+service|not\s+working|stuck|shutdown|shut\s*off)"
 ASSET_WORKING_RE = r"(?:working|functioning|operational|running|in\s+service|restored|fixed|repaired|back\s+(?:up|on|in\s+service))"
 
 
@@ -228,7 +247,8 @@ def _asset_status(text: str, side: str) -> tuple[bool, bool]:
         if segment.strip()
     ] or [text]
     return (
-        any(_side_has_status(segment, side, ASSET_AFFECTED_RE) and not NEGATED_ELEVATOR_PROBLEM_RE.search(segment) for segment in segments),
+        any(_side_has_status(UNAVAILABLE_OPERATION.sub("unavailable", segment), side, ASSET_AFFECTED_RE)
+            for segment in segments if not NEGATED_ELEVATOR_PROBLEM_RE.search(segment)),
         any(_side_has_status(elevator_restoration_text(segment), side, ASSET_WORKING_RE) for segment in segments),
     )
 

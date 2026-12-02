@@ -26,7 +26,7 @@ def browser():
 
 @pytest.mark.parametrize("scenario", ["issued", "disabled", "stale_source", "tampered_during_fence",
                                       "ambiguous", "old_receipt", "wrong_route", "human_challenge",
-                                      "details_link", "conflicting_link", "delayed_enable"])
+                                      "details_link", "conflicting_link", "delayed_enable", "owner_advanced"])
 def test_fenced_modern_submission_on_offline_pages(browser, tmp_path, scenario):
     fields = {"Problem":"Elevator", "Problem Detail":"Not Working", "Additional Details":"Bldg w/ Multiple Devices",
               "Description":"Fixture outage", "Address":"123 TEST ST, BROOKLYN",
@@ -39,7 +39,7 @@ def test_fenced_modern_submission_on_offline_pages(browser, tmp_path, scenario):
         review += "<script>const final=document.querySelector('button'); final.disabled=true; setTimeout(()=>final.disabled=false,190)</script>"
     if scenario == "old_receipt":
         review += f"<p>Earlier SR {NUMBER}</p>"
-    if scenario == "human_challenge":
+    if scenario in {"human_challenge", "owner_advanced"}:
         review += "<iframe title='hCaptcha verification' src='/mock-challenge'></iframe>"
     result = f"<section id='sr-summary'>Service Request Number: {NUMBER}</section>"
     if scenario in {"details_link", "conflicting_link"}:
@@ -62,6 +62,9 @@ def test_fenced_modern_submission_on_offline_pages(browser, tmp_path, scenario):
         armed = []
         def fence():
             armed.append(True)
+            if scenario == "owner_advanced":
+                # Model the official site independently advancing after its human review.
+                page.evaluate("(target) => setTimeout(() => location.assign(target), 60)", target)
             if scenario == "tampered_during_fence":
                 page.get_by_text("Fixture outage", exact=True).evaluate("(x)=>x.textContent='Different claim'")
             return scenario != "stale_source"
@@ -69,7 +72,9 @@ def test_fenced_modern_submission_on_offline_pages(browser, tmp_path, scenario):
                       "borough":"BROOKLYN","full_address":"123 TEST ST, BROOKLYN"}, screenshots=tmp_path,
                       observed=datetime(2024,2,15,14,14,tzinfo=ZoneInfo("America/New_York")),
                       before_submit=fence, timeout_seconds=.45)
-        if scenario in {"issued", "details_link", "delayed_enable"}:
+        if scenario == "owner_advanced":
+            kwargs.update(human_wait_seconds=3, confirm_armed=lambda: pytest.fail("Worker attempted another submit"))
+        if scenario in {"issued", "details_link", "delayed_enable", "owner_advanced"}:
             receipt = portal._finish_modern(page, **kwargs)
             assert receipt.service_request_number == NUMBER
             assert Path(receipt.review_screenshot_path).is_file() and Path(receipt.confirmation_screenshot_path).is_file()
@@ -80,7 +85,7 @@ def test_fenced_modern_submission_on_offline_pages(browser, tmp_path, scenario):
                 portal._finish_modern(page, **kwargs)
         assert len(armed) == (0 if scenario in {"disabled","human_challenge"} else 1)
         should_click = scenario in {"issued", "ambiguous", "old_receipt", "wrong_route", "details_link", "conflicting_link", "delayed_enable"}
-        assert visits.count(BASE + target) == int(should_click)
+        assert visits.count(BASE + target) == int(should_click or scenario == "owner_advanced")
     finally:
         context.close()
 

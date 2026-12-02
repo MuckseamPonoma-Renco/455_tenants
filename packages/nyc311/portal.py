@@ -526,21 +526,46 @@ def _lookup_matches(page_text: str, sr_number: str) -> bool:
 
 
 def _finish_modern(page, *, description, building, observed, screenshots, before_submit,
-                   timeout_seconds=60, human_wait_seconds=0, weather_question=None):
+                   timeout_seconds=60, human_wait_seconds=0, weather_question=None, confirm_armed=None):
     from packages.nyc311 import elevator_v2
 
     if not callable(before_submit):
         raise PortalSubmissionCancelled("A job-bound final fence is required")
     if not _is_portal_authenticated(page):
         raise PortalHumanVerificationRequired(reason="sign_in")
-    if _human_verification_required(page) and human_wait_seconds:
-        print("NYC311 requires human verification in the visible browser.", flush=True)
-        deadline = time.monotonic() + min(900, max(0, human_wait_seconds))
-        while _human_verification_required(page) and time.monotonic() < deadline:
-            page.wait_for_timeout(500)
+    full = f"{building['street_address'].upper()}, {building['borough'].upper()}"
+    if human_wait_seconds and _human_verification_required(page):
+        elevator_v2.verify_review(page, description=description, full_address=full, observed=observed,
+                                   weather_question=weather_question)
+        review_url = page.url
+        review_path = _save_screenshot(page, screenshots, "visible_review")
+        previous = page.locator("body").inner_text() + " " + " ".join(
+            page.locator('a[href*="srnum="]').evaluate_all("(xs)=>xs.map(x=>x.href)"))
+        if not callable(confirm_armed) or not before_submit():
+            raise PortalSubmissionCancelled("Visible review is no longer eligible")
+        # The city can advance when the owner verifies. Fence before yielding the
+        # Review page and consume an independently issued receipt without clicking again.
+        try:
+            print("NYC311 is waiting for your verification in the visible browser.", flush=True)
+            deadline = time.monotonic() + min(900, human_wait_seconds)
+            while page.url == review_url and _human_verification_required(page) and time.monotonic() < deadline:
+                page.wait_for_timeout(250)
+            if page.url != review_url:
+                receipt = elevator_v2.confirmation_receipt(page, previous)
+                if not receipt:
+                    raise ValueError("Visible review advanced without a verifiable city receipt")
+                return PortalSubmissionResult(receipt[0], receipt[1], page.url, "", building["full_address"], True,
+                                              review_path, _save_screenshot(page, screenshots, "visible_confirmation"))
+            if _human_verification_required(page):
+                raise ValueError("Visible session ended without a confirmed outcome")
+            return _finish_modern(page, description=description, building=building, observed=observed,
+                                  screenshots=screenshots, before_submit=confirm_armed,
+                                  timeout_seconds=timeout_seconds, weather_question=weather_question)
+        except Exception as exc:
+            raise PortalSubmissionUncertain("Reconcile the owner's visible city session before any retry",
+                                             evidence_path=review_path) from exc
     if _human_verification_required(page):
         raise PortalHumanVerificationRequired(evidence_path=_save_screenshot(page, screenshots, "verification_needed"))
-    full = f"{building['street_address'].upper()}, {building['borough'].upper()}"
     review = elevator_v2.verify_review(page, description=description, full_address=full, observed=observed, weather_question=weather_question)
     if not review["submit_control_enabled"]:
         # The city enables the final control after its client-side validation.
@@ -596,6 +621,7 @@ def submit_elevator_complaint(
     screenshot_dir: str | Path | None = None,
     before_submit: Callable[[], bool] | None = None,
     human_verification_timeout_seconds: int = 0,
+    confirm_armed: Callable[[], bool] | None = None,
 ) -> PortalSubmissionResult:
     if human_verification_timeout_seconds and headless:
         raise ValueError("Human verification requires a visible browser")
@@ -649,6 +675,7 @@ def submit_elevator_complaint(
                     return _finish_modern(page, description=description, building=building, observed=observed,
                                           screenshots=screenshot_path, before_submit=before_submit,
                                           human_wait_seconds=human_verification_timeout_seconds,
+                                          confirm_armed=confirm_armed,
                                           weather_question=reviewed["weather_question"])
                 return PortalSubmissionResult(
                     service_request_number=None, confirmation_text=page.locator("body").inner_text(),
@@ -708,10 +735,17 @@ def submit_elevator_complaint(
                 confirmation_screenshot_path=None,
             )
         if human_verification_timeout_seconds and _human_verification_required(page):
+            if not callable(confirm_armed) or not callable(before_submit) or not before_submit():
+                raise PortalSubmissionCancelled("Visible review is no longer eligible")
+            before_submit = confirm_armed
             deadline = time.monotonic() + min(900, max(0, human_verification_timeout_seconds))
             print("NYC311 requires human verification in the visible browser; waiting before submission.", flush=True)
+            visible_review = page.url
             while _human_verification_required(page) and time.monotonic() < deadline:
                 page.wait_for_timeout(1000)
+            if page.url != visible_review or _human_verification_required(page):
+                raise PortalSubmissionUncertain("Reconcile the owner's visible city session before any retry",
+                                                evidence_path=review_screenshot_path)
         if _human_verification_required(page):
             browser.close()
             raise PortalHumanVerificationRequired(evidence_path=review_screenshot_path)

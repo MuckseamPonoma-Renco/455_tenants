@@ -87,6 +87,7 @@ def main() -> None:
                         sources=LIVE_CAPTURE_SOURCES,
                         sender=m.sender,
                         require_same_witness=mid in strict_witness,
+                        chat_name=m.chat_name,
                     )
             if duplicate:
                 deduped += 1

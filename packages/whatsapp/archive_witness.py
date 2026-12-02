@@ -5,6 +5,7 @@ import json
 from packages.tasker_capture import cross_source_duplicate_window_seconds, cross_source_text_signature, normalize_tasker_capture
 from packages.timeutil import parse_ts_to_epoch
 from packages.whatsapp.attachments import parse_attachment_manifest
+from packages.whatsapp.edited_alias import comma_spacing
 
 
 def competing_witness_ids(identities):
@@ -17,7 +18,7 @@ def competing_witness_ids(identities):
         if epoch is None:
             continue
         normalized = normalize_tasker_capture(msg.chat_name, msg.sender, msg.text)
-        groups[(normalized.chat_name, cross_source_text_signature(msg.text))].append(
+        groups[(normalized.chat_name, comma_spacing(cross_source_text_signature(msg.text)))].append(
             (epoch, normalized.sender.casefold(), identity.message_id)
         )
     result = set()
