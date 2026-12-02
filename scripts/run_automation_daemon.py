@@ -294,12 +294,17 @@ def main() -> None:
     review_retry_seconds = max(60, _env_int('AUTOMATION_REVIEW_RETRY_SECONDS', 900))
     next_review_retry_at = time.monotonic() if llm_enabled() else None
     next_session_check_at = time.monotonic() if session_health.configured() and _env_bool('AUTO_FILE_ENABLED', False) else None
+    next_form_check_at = next_session_check_at
 
     while True:
         did_work = False
         try:
+            if next_form_check_at is not None and time.monotonic() >= next_form_check_at:
+                entry = _run_step('NYC311 public form contract', lambda: form_contract.save(form_contract.probe()))
+                # Renew halfway through the receipt's lifetime, independently of saved login checks.
+                delay = form_contract.MAX_PROBE_AGE_SECONDS // 2 if entry and entry.get('state') == 'entry_verified' else 300
+                next_form_check_at = time.monotonic() + delay
             if next_session_check_at is not None and time.monotonic() >= next_session_check_at:
-                _run_step('NYC311 public form contract', form_contract.refresh_if_due)
                 auth = _run_work_step('NYC311 session check', session_health.check_saved_session, poll_seconds=poll_seconds)
                 if auth and auth.get('state') == 'ready':
                     _run_step('resume verified sign-in holds', release_verified_sign_in_holds)

@@ -106,6 +106,7 @@ def test_session_probe_schedule_and_short_failure_retry(monkeypatch):
     monkeypatch.setenv('AUTO_FILE_ENABLED', '1')
     monkeypatch.setattr(automation.session_health, 'configured', lambda: True)
     monkeypatch.setattr(automation.session_health, 'check_interval_seconds', lambda: 1800)
+    monkeypatch.setattr(automation.form_contract, 'probe', lambda: {'state':'entry_verified','form':'fixture','reason':'fixture'})
     def probe():
         checked.append(automation.time.monotonic())
         return {'state': next(states, 'ready')}
@@ -115,6 +116,47 @@ def test_session_probe_schedule_and_short_failure_retry(monkeypatch):
     assert checked == [0, 1800, 2100]
     assert released == [0, 2100]
     assert filings == [0, 900, 1800]
+
+
+def test_form_renewal_survives_a_recent_receipt_and_an_hourly_login(monkeypatch):
+    contract = automation.form_contract
+    success = {"state": "entry_verified", "form": contract.NEW_FORM, "reason": "modern_entry_present"}
+    failure = {"state": "unavailable", "form": "unknown", "reason": "entry_probe_unavailable"}
+    contract.save(success)
+    results = iter([success, failure, success, success])
+    checks = []
+    logins = []
+    recorded = []
+    real_save = contract.save
+
+    def probe():
+        checks.append(automation.time.monotonic())
+        return next(results)
+
+    def save(result):
+        receipt = real_save(result)
+        recorded.append(contract.current()["state"])
+        return receipt
+
+    monkeypatch.setenv("AUTO_FILE_ENABLED", "1")
+    monkeypatch.setattr(automation.session_health, "configured", lambda: True)
+    monkeypatch.setattr(automation.session_health, "check_interval_seconds", lambda: 3600)
+    monkeypatch.setattr(automation.session_health, "check_saved_session",
+                        lambda: logins.append(automation.time.monotonic()) or {"state": "ready"})
+    monkeypatch.setattr(automation, "release_verified_sign_in_holds", lambda: 0)
+    monkeypatch.setattr(contract, "probe", probe)
+    monkeypatch.setattr(contract, "save", save)
+    _run_loop(monkeypatch, filing_results=[], duration=3950)
+    assert checks == [0, 1800, 2100, 3900]
+    assert recorded == ["entry_verified", "unavailable", "entry_verified", "entry_verified"]
+    assert logins == [0, 3600]
+
+
+def test_disabled_filing_does_not_probe_the_city_form(monkeypatch):
+    monkeypatch.setenv("AUTO_FILE_ENABLED", "0")
+    monkeypatch.setattr(automation.session_health, "configured", lambda: True)
+    monkeypatch.setattr(automation.form_contract, "probe", lambda: pytest.fail("Filing disabled"))
+    _run_loop(monkeypatch, filing_results=[], duration=2000)
 
 
 def test_failed_review_recovery_is_periodic_and_backs_off_errors(monkeypatch):
