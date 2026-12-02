@@ -7,7 +7,7 @@
 // @match       https://portal.311.nyc.gov/
 // @match       https://portal.311.nyc.gov/article/*
 // @match       https://portal.311.nyc.gov/servicerequest-create/*
-// @match       https://portal.311.nyc.gov/sr-summary/*
+// @match       https://portal.311.nyc.gov/sr-summary*
 // @noframes
 // @run-at      document-end
 // @inject-into content

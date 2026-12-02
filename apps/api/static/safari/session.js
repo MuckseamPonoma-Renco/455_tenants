@@ -105,17 +105,8 @@ async function deliverReceipt(receipt) {
 async function onReview() {
   await waitFor(() => submitButton(), "Complete and Submit");
   review(state.form, state.weather);
-  await api("/safari/review-ready", { attempt: state.attempt });
-  if (!state.reviewed) {
-    state.reviewed = true;
-    state.previous = priorNumbers();
-    await persist();
-  }
-  message(
-    "Complete NYC311’s verification here. Keep this tab open while 311 Alerts finishes your complaint.",
-  );
   const ends = Math.min(state.form.expires * 1000, Date.now() + 15 * 60000);
-  const startedDisabled = !enabled(submitButton());
+  let waitingForEnabledControl = !enabled(submitButton());
   let anotherSubmit = false,
     ownClick = false;
   function seenSubmit(event) {
@@ -133,14 +124,31 @@ async function onReview() {
   }
   document.addEventListener("click", seenSubmit, true);
   document.addEventListener("submit", seenSubmit, true);
+  if (!state.reviewed) {
+    state.reviewed = true;
+    state.previous = priorNumbers();
+    await persist();
+  }
+  await api("/safari/review-ready", { attempt: state.attempt });
   // Read only the city's ordinary Submit control. The owner handles any
   // verification in the city page. Never enter or interact with challenge frames.
   const challengeVisible = () =>
     [...document.querySelectorAll("iframe")].some(
       (f) => visible(f) && /captcha|verification/i.test(f.title + " " + f.src),
     );
+  if (step() === creation("review"))
+    message(
+      !waitingForEnabledControl && challengeVisible()
+        ? "Complete NYC311’s verification here. If NYC311 keeps Complete and Submit enabled throughout, tap it once. 311 Alerts will save the city receipt."
+        : "Complete NYC311’s verification here. Keep this tab open while 311 Alerts finishes your complaint.",
+    );
   while (step() === creation("review") && Date.now() < ends) {
-    if (!state.requested && enabled(submitButton()) && (startedDisabled || !challengeVisible())) {
+    if (!enabled(submitButton())) waitingForEnabledControl = true;
+    if (
+      !state.requested &&
+      enabled(submitButton()) &&
+      (waitingForEnabledControl || !challengeVisible())
+    ) {
       if (document.hidden) {
         await sleep(300);
         continue;
@@ -176,8 +184,17 @@ async function onReview() {
 }
 async function city() {
   if (!state) return;
+  async function accountReady() {
+    if (signedIn()) return true;
+    try {
+      await waitFor(signedIn, "the signed-in city menu", 6000);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   if (state.setupTicket) {
-    if (step() === "" && signedIn()) {
+    if (step() === "" && (await accountReady())) {
       location.assign(ARTICLE);
       return;
     }
@@ -190,7 +207,7 @@ async function city() {
         ),
       "the official elevator report article",
     );
-    if (!signedIn()) {
+    if (!(await accountReady())) {
       message(
         "Sign in to NYC311 in this Safari tab and return to the elevator article to finish setup.",
       );
@@ -212,14 +229,14 @@ async function city() {
     const result = await waitFor(
       () => cityReceipt(state.previous),
       "a unique new city case number",
-      15000,
+      60000,
     );
     await sendReceipt(result);
     return;
   }
   if (Date.now() >= state.form.expires * 1000)
     throw Error("This report has expired. A fresh observation is needed.");
-  if (!signedIn()) {
+  if (!(await accountReady())) {
     message(
       "Sign in to your usual NYC311 account in this Safari tab. Return to this tab after NYC.ID sign-in.",
     );
@@ -261,7 +278,7 @@ async function city() {
   }
   if (step() === "/sr-summary" && state.reviewed)
     await sendReceipt(
-      await waitFor(() => cityReceipt(state.previous), "a unique new city case number"),
+      await waitFor(() => cityReceipt(state.previous), "a unique new city case number", 60000),
     );
 }
 async function bridge() {
