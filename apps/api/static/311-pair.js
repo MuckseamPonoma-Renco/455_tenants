@@ -38,6 +38,36 @@ if (!match) {
     setup.hidden = true;
     el("install").hidden = true;
     el("retest").hidden = false;
+    el("safari-setup").hidden = false;
+    api("safari-setup",device).then(value=>{
+      const link=el("safari-setup").querySelector("a");
+      link.href=value.url;
+      if(value.checked_at) {
+        link.textContent="Check iPhone Safari setup";
+        el("retest").textContent="Test the Safari notification";
+      }
+    }).catch(showError);
+  }
+
+  async function loadWork() {
+    const {items} = await api("work", device);
+    const list = el("work-list");
+    list.replaceChildren();
+    list.hidden = true;
+    if (items.length === 1) {
+      location.replace(items[0].url);
+      return;
+    }
+    el("status").textContent = items.length ? "Choose the complaint to review." : "No complaints are waiting for you.";
+    for (const item of items) {
+      const li = document.createElement("li");
+      const link = document.createElement("a");
+      link.href = item.url;
+      link.textContent = item.description + " · " + format(item.observed);
+      li.append(link);
+      list.append(li);
+    }
+    list.hidden = !items.length;
   }
   async function test() {
     polls = 0;
@@ -70,12 +100,20 @@ if (!match) {
     finally { button.disabled = false; }
   };
   el("retest").onclick = () => test().catch(showError);
-  if (!capable) {
+  if (!capable && !device) {
     setup.hidden = true;
     note.textContent = "Open the installed 311 Alerts app in a browser that supports notifications.";
   } else if (device) {
     paired();
-    navigator.serviceWorker.ready.then(reg => reg.active?.postMessage("retry-receipts"));
+    loadWork().catch(showError);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden) loadWork().catch(showError);
+    });
+    navigator.serviceWorker?.addEventListener("message", event => {
+      if (!document.hidden && event.data === "311-work-changed") loadWork().catch(showError);
+    });
+    if(navigator.serviceWorker) navigator.serviceWorker.register("/operator/311-worker.js",{updateViaCache:"none"})
+      .then(reg=>{reg.active?.postMessage("retry-receipts");return reg.update();}).catch(showError);
     status().catch(error => { setup.hidden = false; showError(error); });
   }
 }

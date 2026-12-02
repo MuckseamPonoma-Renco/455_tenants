@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 
 from packages.db import FilingJob, ServiceRequestCase
+from packages.nyc311 import owner_history
 from packages.nyc311.planner import (
     _filing_payload_is_current,
     _payload_sha256,
@@ -31,6 +32,8 @@ def directory():
 
 
 def deadline(job):
+    if owner_history.is_history(job):
+        return owner_history.deadline(job)
     try:
         stamp = parse_ts_to_epoch(json.loads(job.payload_json)["incident"]["start_ts"])
         hours = int(os.getenv("AUTO_FILE_MAX_INCIDENT_AGE_HOURS", "24"))
@@ -76,6 +79,8 @@ def owned_job(session, job_id, proof, *, lock=False):
 
 
 def actionable(session, job, now):
+    if owner_history.is_history(job) and job.state == owner_history.READY:
+        return owner_history.validate(session, job, now)
     end = deadline(job)
     if (
         job.state != "awaiting_human_verification"
@@ -89,6 +94,18 @@ def actionable(session, job, now):
     return assisted_preview_payload(session, job.job_id)
 
 
+def source_still_supports(session, job, now):
+    if owner_history.is_history(job):
+        try:
+            owner_history.validate(session, job, now)
+        except ValueError:
+            return False
+        return True
+    return _filing_payload_is_current(session, job) and not live_source_hold(
+        session, json.loads(job.payload_json)
+    )
+
+
 def view(session, job, now):
     end = deadline(job)
     if not end or now > end + 7 * 86400:
@@ -99,6 +116,7 @@ def view(session, job, now):
         "can_open": False,
         "owner_filing": False,
         "can_file": False,
+        "mac_available": not owner_history.is_history(job),
     }
     if job.state == "submitted":
         base["receipt"] = session.scalar(
@@ -108,12 +126,16 @@ def view(session, job, now):
         )
         return base
     if owner_started(job) and job.state in ("submitting", "submission_unknown"):
+        from packages.nyc311.phone_browser import tag
+
         payload = json.loads(job.payload_json)
         base.update(
             owner_filing=True,
-            can_file=now < end
-            and _filing_payload_is_current(session, job)
-            and not live_source_hold(session, payload),
+            safari_filing=bool(tag(job, "Safari tab")),
+            phone_receipt_pending=bool(tag(job, "Safari city receipt")),
+            can_file=not tag(job, "Safari tab")
+            and now < end
+            and source_still_supports(session, job, now),
         )
     else:
         try:
@@ -134,6 +156,47 @@ def owner_started(job):
         r"(?:^| \| )owner filing started=(\d+) ([0-9a-f]{64})(?: \||$)", job.notes or ""
     )
     return int(match[1]) if match and match[2] == _payload_sha256(job) else None
+
+
+def phone_work(session, now):
+    """Recover current owner handoffs from the filing queue when the phone icon opens."""
+    jobs = session.scalars(
+        select(FilingJob)
+        .where(
+            FilingJob.filing_channel.in_(
+                ("portal_playwright", "portal_playwright_pilot", owner_history.CHANNEL)
+            ),
+            FilingJob.state.in_(
+                (
+                    "awaiting_human_verification",
+                    owner_history.READY,
+                    "submitting",
+                    "submission_unknown",
+                )
+            ),
+        )
+        .order_by(FilingJob.job_id)
+    )
+    work = []
+    for job in jobs:
+        if job.state not in (
+            "awaiting_human_verification",
+            owner_history.READY,
+        ) and not owner_started(job):
+            continue
+        try:
+            info = view(session, job, now)
+        except ValueError:
+            continue
+        if info["can_open"] or info["owner_filing"]:
+            work.append(
+                {
+                    "url": f"/operator/311#{job.job_id}.{token(job)}",
+                    "description": info["description"],
+                    "observed": info["observed"],
+                }
+            )
+    return work
 
 
 def reserve_for_phone(session, job, now):

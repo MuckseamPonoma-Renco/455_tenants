@@ -7,15 +7,160 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from apps.api.routers import verification
-from packages.db import FilingJob, RawMessage, ServiceRequestCase, get_session
-from packages.incident.extractor import classify_and_upsert_incident
+from packages.db import FilingJob, ServiceRequestCase, get_session
 from packages.nyc311 import (
     handoff,
     handoff_alerts,
     portal,
     portal_worker,
     filing_health,
+    push_device,
+    phone_browser,
 )
+
+
+def test_enrolled_phone_icon_recovers_only_actionable_or_reserved_work(client, held):
+    job_id, headers, _ = held
+    phone_secret = "phone-fixture-" + "x" * 28
+    with push_device.edit("device") as data:
+        data["browser"] = {
+            "credential": push_device.digest(phone_secret),
+            "subscription": {"endpoint": "fixture"},
+        }
+    phone = {"Authorization": "Bearer " + phone_secret}
+    url = "/operator/311-push/work"
+    assert client.get(url).status_code == 403
+    assert client.get(url, headers=headers).status_code == 403
+    response = client.get(url, headers=phone)
+    assert response.headers["Cache-Control"] == "no-store"
+    (item,) = response.json()["items"]
+    assert item["url"] == f"/operator/311#{job_id}." + headers[
+        "Authorization"
+    ].removeprefix("Bearer ")
+    assert client.get(url, headers=phone).json() == response.json()
+    with get_session() as s:
+        job = s.get(FilingJob, job_id)
+        assert job.state == "awaiting_human_verification"
+        assert handoff.phone_work(s, handoff.deadline(job) + 1) == []
+    assert client.post(f"/operator/311/{job_id}/phone", headers=headers).json()[
+        "owner_filing"
+    ]
+    assert client.get(url, headers=phone).json()["items"] == [item]
+    with get_session() as s:
+        job = s.get(FilingJob, job_id)
+        job.state = "submission_unknown"
+        job.notes = "independent unresolved submission"
+        s.commit()
+    assert client.get(url, headers=phone).json() == {"items": []}
+
+
+@pytest.mark.parametrize("city_advanced", [False, True])
+def test_safari_claim_click_and_delayed_city_receipt(
+    client, held, monkeypatch, city_advanced
+):
+    from uuid import uuid4
+
+    job_id, auth, _ = held
+    base = f"/operator/311/{job_id}"
+    api = base + "/safari/"
+    tab = {"attempt": str(uuid4())}
+    assert client.post(api + "start", json=tab).status_code == 403
+    assert (
+        client.post(
+            api + "start", json={**tab, "tap": str(uuid4())}, headers=auth
+        ).status_code
+        == 425
+    )
+    assert client.get(base, headers=auth).json()["can_open"]
+    start = client.post(api + "start", json=tab, headers=auth)
+    assert start.status_code == 200, start.text
+    assert start.json()["description"] and start.json()["building"]["zip"]
+    assert client.post(api + "start", json=tab, headers=auth).json() == start.json()
+    assert (
+        client.post(
+            api + "start", json={"attempt": str(uuid4())}, headers=auth
+        ).status_code
+        == 409
+    )
+    view = client.get(base, headers=auth).json()
+    assert view["safari_filing"] and not view["can_file"]
+    assert portal_worker.run_portal_filing_once(verify_lookup=False)["job"] is None
+    if not city_advanced:
+        with monkeypatch.context() as patch:
+            patch.setattr(handoff, "live_source_hold", lambda *_: "newer outage status")
+            assert (
+                client.post(
+                    api + "submit-permission", json=tab, headers=auth
+                ).status_code
+                == 409
+            )
+        assert client.post(
+            api + "submit-permission", json=tab, headers=auth
+        ).json() == {"granted": True}
+        assert (
+            client.post(api + "submit-permission", json=tab, headers=auth).status_code
+            == 409
+        )
+    receipt = {**tab, "number": "311-12345678", "summary_id": str(uuid4())}
+
+    def offline(*_, **__):
+        raise OSError("city lookup temporarily offline")
+
+    monkeypatch.setattr(phone_browser, "lookup_service_request_status", offline)
+    assert (
+        client.post(
+            api + "receipt", json={**receipt, "attempt": str(uuid4())}, headers=auth
+        ).status_code
+        == 409
+    )
+    assert (
+        client.post(api + "receipt", json=receipt, headers=auth).json()["state"]
+        == "verifying_receipt"
+    )
+    assert (
+        client.post(
+            api + "receipt", json={**receipt, "number": "311-88888888"}, headers=auth
+        ).status_code
+        == 409
+    )
+    assert client.get(base, headers=auth).json()["phone_receipt_pending"]
+    stamp = datetime.now(ZoneInfo("America/New_York")).strftime("%m/%d/%Y, %I:%M %p")
+
+    def lookup(address):
+        return SimpleNamespace(
+            found=True,
+            status="Open",
+            service_request_number=receipt["number"],
+            page_text=f"SR Number\n{receipt['number']}\nSR Status\nOpen\nDate Reported\n{stamp}\nProblem\nElevator\nSR Address\n{address}",
+        )
+
+    monkeypatch.setattr(
+        phone_browser,
+        "lookup_service_request_status",
+        lambda *_, **__: lookup("different address"),
+    )
+    phone_browser.reconcile_waiting()
+    assert client.get(base, headers=auth).json()["state"] == "submission_unknown"
+    monkeypatch.setattr(
+        phone_browser,
+        "lookup_service_request_status",
+        lambda *_, **__: lookup(view["address"]),
+    )
+    refreshes = []
+    monkeypatch.setattr(
+        "packages.worker_jobs._safe_sync_sheets", lambda: refreshes.append(True)
+    )
+    phone_browser.reconcile_waiting()
+    phone_browser.reconcile_waiting()
+    assert refreshes == [True]
+    assert (
+        client.post(api + "receipt", json=receipt, headers=auth).json()["state"]
+        == "submitted"
+    )
+    assert client.get(base, headers=auth).json()["receipt"] == receipt["number"]
+    with get_session() as s:
+        assert s.query(FilingJob).count() == s.query(ServiceRequestCase).count() == 1
+        assert s.query(ServiceRequestCase).one().source == "owner_safari_receipt"
 
 
 @pytest.fixture
@@ -36,20 +181,21 @@ def held(client, tmp_path, monkeypatch):
         handoff_alerts, "send_message", lambda n, m: sent.append((n, m)) or "SMS"
     )
     ts = int(time.time()) - 60
-    with get_session() as s:
-        raw = RawMessage(
-            message_id="synthetic-source",
-            chat_name="Tenants",
-            sender_hash="tenant",
-            source="whatsapp_web",
-            ts_epoch=ts,
-            ts_iso=datetime.fromtimestamp(ts, timezone.utc).isoformat(),
-            text="North lift out.",
-        )
-        s.add(raw)
-        s.flush()
-        classify_and_upsert_incident(s, raw, allow_filing_job=True)
-        s.commit()
+    batch = {
+        "items": [
+            {
+                "chat_name": "Tenants",
+                "sender": "Fixture tenant",
+                "ts_epoch": ts,
+                "ts_iso": datetime.fromtimestamp(ts, timezone.utc).isoformat(),
+                "text": "North lift out.",
+            }
+        ]
+    }
+    intake = "/ingest/whatsapp_web_batch"
+    api_auth = {"Authorization": "Bearer test-token"}
+    assert client.post(intake, json=batch, headers=api_auth).json()["inserted"] == 1
+    assert client.post(intake, json=batch, headers=api_auth).json()["inserted"] == 0
 
     def challenge(*args, **kwargs):
         raise portal.PortalHumanVerificationRequired(reason="captcha")

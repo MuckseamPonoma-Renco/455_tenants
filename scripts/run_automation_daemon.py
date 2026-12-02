@@ -118,9 +118,13 @@ def _run_watchdog_step(*, poll_seconds: int, interval_seconds: int) -> dict:
 
 
 def _refresh_filing_snapshot():
+    from packages.nyc311 import owner_history
+    from packages.nyc311.phone_browser import reconcile_waiting
+    _run_step("Verify a city receipt from the owner's Safari tab", reconcile_waiting)
     with get_session() as session:
         counts = filing_health.snapshot(session)
-    if counts.get("needs_human"):
+        owner_waiting = counts.get("needs_human") or owner_history.waiting_for_alert(session, time.time())
+    if owner_waiting:
         from packages.nyc311.handoff_alerts import dispatch
         notice = _run_step("311 verification alert", dispatch)
         write_automation_status(filing_health._path(), verification_alert=notice or {"state":"error"})

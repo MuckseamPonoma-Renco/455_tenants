@@ -27,6 +27,7 @@ async function refresh() {
   clearTimeout(timer);
   const v=await request();
   const messages={
+    owner_history_ready:"Your combined historical complaint is ready for review.",
     awaiting_human_verification:"NYC311 needs a person to complete verification.",
     claimed:"The worker is preparing or checking the city Review page.",
     submitting:"Submission is in progress. Wait for the receipt.",
@@ -34,7 +35,9 @@ async function refresh() {
     skipped:"This report is no longer current. A new observation is needed.",
     submitted:"NYC311 issued receipt "+(v.receipt || "(awaiting readback)")+"."
   };
-  el("status").textContent=v.owner_filing ? "You have reserved this complaint for phone filing." :
+  el("status").textContent=v.phone_receipt_pending ? "NYC311 issued a number. The Mac is verifying it with the city." :
+    v.safari_filing ? "Continue in the original NYC311 Safari tab. Its issued number will be verified automatically." :
+    v.owner_filing ? "You have reserved this complaint for phone filing." :
     (v.state==="awaiting_human_verification" && !v.can_open ? "The report needs fresh evidence or another review before filing." :
     (messages[v.state] || "This complaint is no longer available for this action."));
   el("details").hidden=!(v.can_open || v.owner_filing);
@@ -45,9 +48,11 @@ async function refresh() {
     el("expires").textContent=format(v.expires);
   }
   el("automatic").hidden=!v.can_open;
+  el("open").hidden=el("mac-help").hidden=v.mac_available===false;
+  if(v.can_open) el("safari-review").href="/phone-311/start#"+match[1]+"."+match[2];
   el("manual").hidden=!v.owner_filing;
   el("routes").hidden=!v.can_file;
-  if (["claimed","submitting","awaiting_human_verification"].includes(v.state))
+  if (v.phone_receipt_pending || ["claimed","submitting","awaiting_human_verification"].includes(v.state))
     timer=setTimeout(()=>run(refresh),15000);
 }
 async function run(fn) {
@@ -68,7 +73,31 @@ el("receipt").onsubmit=e=>{
   e.preventDefault();
   run(async()=>{await request("/receipt",{number:el("number").value,issued_to_me_for_this_report:el("attest").checked});await refresh();});
 };
-if (match) run(refresh);
+async function enableSafariTap() {
+  const device=localStorage.getItem("311-alert-device");
+  if(!device) return;
+  const res=await fetch("/operator/311-push/safari-setup",{cache:"no-store",credentials:"omit",
+    headers:{Authorization:"Bearer "+device}});
+  if(!res.ok) return;
+  const setup=await res.json();
+  el("case-safari-setup").querySelector("a").href=setup.url;
+  el("case-safari-setup").hidden=Boolean(setup.checked_at);
+  if(!setup.checked_at) return;
+  const link=el("safari-review");
+  if(link.dataset.tapReady) return;
+  link.dataset.tapReady="true";
+  link.addEventListener("click",e=>{
+    if(!e.isTrusted) return;
+    const nonce=crypto.randomUUID();
+    link.href="/phone-311/start#go."+match[1]+"."+match[2]+"."+nonce;
+    fetch("/operator/311/"+match[1]+"/safari/tap",{method:"POST",cache:"no-store",keepalive:true,credentials:"omit",
+      headers:{Authorization:"Bearer "+match[2],"Content-Type":"application/json"},body:JSON.stringify({attempt:nonce})}).catch(()=>{});
+  });
+}
+if (match) {
+  run(refresh);enableSafariTap().catch(()=>{});
+  document.addEventListener("visibilitychange",()=>{if(!document.hidden) enableSafariTap().catch(()=>{});});
+}
 else {
   el("heading").textContent="311 Alerts";
   el("status").textContent="Receive a notice when a prepared complaint needs your verification.";

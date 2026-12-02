@@ -101,8 +101,11 @@ def issue(device, identity, *, url, body, expires, test=False, now=None):
             "topic": topic,
             "token": token,
             "test": test,
+            "safari": bool(browser.get("safari_checked_at")) and not test,
         },
     }
+    if test and browser.get("safari_checked_at"):
+        data["message"]["setup"] = devices.safari_setup(device, via_alert=True)["url"]
     result = deliver(data)
     with devices.edit("push-notices") as records:
         record = records[topic]
@@ -129,7 +132,12 @@ def acknowledge(topic, token, kind):
 
 
 def test_status(device):
-    topic = _topic(device, "device-test")
+    identity = (
+        "safari-handoff-test"
+        if device["browser"].get("safari_checked_at")
+        else "device-test"
+    )
+    topic = _topic(device, identity)
     record = devices.read(devices.directory() / "push-notices.json").get(topic, {})
     return {
         "transport": record.get("result"),

@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import select
 
 from packages.db import FilingJob, get_session
-from packages.nyc311 import handoff, push_device, push_notices
+from packages.nyc311 import handoff, owner_history, push_device, push_notices
 from packages.nyc311.planner import _payload_sha256
 from packages.run_lock import try_file_lock
 
@@ -95,9 +95,15 @@ def waiting(now):
     with get_session() as s:
         rows = s.scalars(
             select(FilingJob).where(
-                FilingJob.state == "awaiting_human_verification",
+                FilingJob.state.in_(
+                    ("awaiting_human_verification", owner_history.READY)
+                ),
                 FilingJob.filing_channel.in_(
-                    ("portal_playwright", "portal_playwright_pilot")
+                    (
+                        "portal_playwright",
+                        "portal_playwright_pilot",
+                        owner_history.CHANNEL,
+                    )
                 ),
             )
         ).all()

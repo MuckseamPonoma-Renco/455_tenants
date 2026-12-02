@@ -97,6 +97,26 @@ def upsert_service_request_case(
     return case
 
 
+def _bind_public_source(session, case, job):
+    from packages.incident.source_observation import source_hash
+    try:
+        payload = json.loads(job.payload_json or "{}")
+        status = json.loads(case.raw_status_json or "{}")
+    except (ValueError, TypeError):
+        return
+    evidence = payload.get("source_evidence") if isinstance(payload, dict) else None
+    if not isinstance(evidence, dict) or not isinstance(status, dict):
+        return
+    mid = evidence.get("message_id")
+    raw = session.get(RawMessage, mid) if isinstance(mid, str) and mid else None
+    if raw is None or evidence.get("source_sha256") != source_hash(raw.text or ""):
+        return
+    audited = status.setdefault("source_audit", {})
+    if isinstance(audited, dict):
+        audited.setdefault("public_anchor", {"message_id": mid, "source_sha256": evidence["source_sha256"]})
+        case.raw_status_json = _json_dumps(status)
+
+
 def create_case_from_filing_job(session, *, job: FilingJob, sr_number: str) -> ServiceRequestCase:
     case = upsert_service_request_case(
         session,
@@ -110,6 +130,9 @@ def create_case_from_filing_job(session, *, job: FilingJob, sr_number: str) -> S
     job.state = "submitted"
     job.updated_at = now_iso()
     job.completed_at = now_iso()
+    # New receipts belong to the precise observation used on the city form.
+    # Older cases without that binding retain their existing public association.
+    _bind_public_source(session, case, job)
     return case
 
 

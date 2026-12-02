@@ -224,3 +224,41 @@ gives the owner the normal city form or phone number and fences the worker
 against a second submission. Enter the issued case number to reconcile it
 against the city's lookup. An expired report requires fresh tenant evidence.
 The notification contains no tenant name, address or complaint narrative.
+
+### Verification in iPhone Safari
+
+Open **311 Alerts** and select **Set up verification in iPhone Safari**. Install
+the free Userscripts Safari extension and the provided 311 helper. Grant access
+to the tenant API site and `portal.311.nyc.gov`. If the setup page opens in an
+in-app browser, use **Open in Safari**. Select **Check Safari on NYC311** and
+sign in to your usual city account in that tab if prompted. A successful check
+records that the helper ran on the tenant site and the official elevator article.
+**Test the Safari notification** exercises the route from a user-requested
+notification back to that public article.
+
+After setup, tapping a real verification notification opens the phone review.
+Opening the Home Screen icon recovers waiting complaints, including a dismissed
+notification. **Review in iPhone Safari** opens a city tab and fills the same
+dated complaint. Keep it open while you complete the city's own verification.
+The helper rechecks the report and the city’s visible fields before using the
+enabled Submit button once. If NYC311 advances when you verify, the helper reads
+the issued number directly. The Mac saves the candidate receipt before checking
+the city’s case number, address, problem and filing time. A delayed lookup retries
+in the existing daemon. A verified receipt updates the supporting public row
+and the case watch. An ambiguous outcome stays reserved for reconciliation.
+
+The helper uses the phone's own city sign-in and private extension storage.
+Job credentials travel to the tenant origin. The helper operates in the
+top-level city tab. Verification stays in the city’s own controls.
+
+### Combining specified historical reports
+
+An owner can explicitly select published observations from one New York date
+and the original jobs that stopped before submission. Use
+`scripts/prepare_owner_311_history.py` with the date, message IDs, original job
+IDs and approved description file. Its default is a read-only preview.
+`--prepare-and-notify` makes one owner handoff after checking source hashes,
+existing cases and overlapping jobs. The latest selected observation supplies
+the city's observed time and the public source row for the verified number.
+Earlier attempts keep their recorded outcomes. The routine WhatsApp worker
+continues to use its ordinary evidence and age checks.

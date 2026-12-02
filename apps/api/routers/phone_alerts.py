@@ -9,7 +9,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 
 from apps.api.routers.verification import HEADERS, ROOT
-from packages.nyc311 import push_device, push_notices
+from packages.db import get_session
+from packages.nyc311 import handoff, push_device, push_notices
 
 router = APIRouter()
 STATIC = ROOT / "apps/api/static"
@@ -101,12 +102,17 @@ def pair(subscription: Subscription, authorization: str | None = Header(default=
 def test_notice(authorization: str | None = Header(default=None)):
     def action():
         device = push_device.authorize_device(bearer(authorization))
+        safari = bool(device["browser"].get("safari_checked_at"))
         push_notices.issue(
             device,
-            "device-test",
+            "safari-handoff-test" if safari else "device-test",
             url="/operator/311",
             test=True,
-            body="Your 311 alert test. Tap this notification to confirm it reached you.",
+            body=(
+                "Tap to test your Safari handoff on the city’s public elevator article."
+                if safari
+                else "Your 311 alert test. Tap this notification to confirm it reached you."
+            ),
             expires=time.time() + 1800,
         )
         return push_notices.test_status(device)
@@ -123,10 +129,38 @@ def device_status(authorization: str | None = Header(default=None)):
     )
 
 
+@router.get("/311-push/work")
+def phone_work(authorization: str | None = Header(default=None)):
+    def action():
+        push_device.authorize_device(bearer(authorization))
+        with get_session() as session:
+            return {"items": handoff.phone_work(session, time.time())}
+
+    return response(action)
+
+
 class Acknowledgement(BaseModel):
     topic: str = Field(pattern=r"^[a-f0-9]{32}$")
     token: str = Field(pattern=r"^[A-Za-z0-9_-]{40}$")
     kind: Literal["shown", "opened"]
+
+
+@router.get("/311-push/safari-setup")
+def safari_setup(authorization: str | None = Header(default=None)):
+    return response(
+        lambda: push_device.safari_setup(
+            push_device.authorize_device(bearer(authorization))
+        )
+    )
+
+
+class SafariCheck(BaseModel):
+    ticket: str = Field(pattern=r"^(a\.)?\d{10}\.[0-9a-f]{64}$")
+
+
+@router.post("/311-push/safari-checked")
+def safari_checked(check: SafariCheck):
+    return response(lambda: push_device.record_safari_setup(check.ticket))
 
 
 @router.post("/311-push/ack")

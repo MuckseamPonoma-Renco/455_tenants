@@ -26,8 +26,9 @@ def browser():
 
 @pytest.mark.parametrize("scenario", ["issued", "disabled", "stale_source", "tampered_during_fence",
                                       "ambiguous", "old_receipt", "wrong_route", "human_challenge",
-                                      "details_link", "conflicting_link", "delayed_enable", "owner_advanced"])
-def test_fenced_modern_submission_on_offline_pages(browser, tmp_path, scenario):
+                                      "details_link", "conflicting_link", "delayed_enable", "owner_advanced",
+                                      "owner_verified", "source_changed_during_verification"])
+def test_fenced_modern_submission_on_offline_pages(browser, tmp_path, scenario, monkeypatch):
     fields = {"Problem":"Elevator", "Problem Detail":"Not Working", "Additional Details":"Bldg w/ Multiple Devices",
               "Description":"Fixture outage", "Address":"123 TEST ST, BROOKLYN",
               "Would you like to stay anonymous?":"Yes, I want to stay anonymous", "Date/Time Observed":"02/15/2024 02:14 PM"}
@@ -60,6 +61,12 @@ def test_fenced_modern_submission_on_offline_pages(browser, tmp_path, scenario):
     try:
         page.goto(review_url)
         armed = []
+        rechecked = []
+        # Stand in for a person finishing verification. This entire browser
+        # context serves fixture HTML, including its simulated city acknowledgement.
+        simulated_owner = scenario in {"owner_verified", "source_changed_during_verification"}
+        if simulated_owner:
+            monkeypatch.setattr(portal, "_human_verification_required", lambda page: not armed)
         def fence():
             armed.append(True)
             if scenario == "owner_advanced":
@@ -72,9 +79,14 @@ def test_fenced_modern_submission_on_offline_pages(browser, tmp_path, scenario):
                       "borough":"BROOKLYN","full_address":"123 TEST ST, BROOKLYN"}, screenshots=tmp_path,
                       observed=datetime(2024,2,15,14,14,tzinfo=ZoneInfo("America/New_York")),
                       before_submit=fence, timeout_seconds=.45)
-        if scenario == "owner_advanced":
+        if simulated_owner:
+            def recheck():
+                rechecked.append(True)
+                return scenario == "owner_verified"
+            kwargs.update(human_wait_seconds=3, confirm_armed=recheck)
+        elif scenario == "owner_advanced":
             kwargs.update(human_wait_seconds=3, confirm_armed=lambda: pytest.fail("Worker attempted another submit"))
-        if scenario in {"issued", "details_link", "delayed_enable", "owner_advanced"}:
+        if scenario in {"issued", "details_link", "delayed_enable", "owner_advanced", "owner_verified"}:
             receipt = portal._finish_modern(page, **kwargs)
             assert receipt.service_request_number == NUMBER
             assert Path(receipt.review_screenshot_path).is_file() and Path(receipt.confirmation_screenshot_path).is_file()
@@ -85,7 +97,9 @@ def test_fenced_modern_submission_on_offline_pages(browser, tmp_path, scenario):
                 portal._finish_modern(page, **kwargs)
         assert len(armed) == (0 if scenario in {"disabled","human_challenge"} else 1)
         should_click = scenario in {"issued", "ambiguous", "old_receipt", "wrong_route", "details_link", "conflicting_link", "delayed_enable"}
-        assert visits.count(BASE + target) == int(should_click or scenario == "owner_advanced")
+        assert visits.count(BASE + target) == int(should_click or scenario in {"owner_advanced", "owner_verified"})
+        if simulated_owner:
+            assert rechecked == [True]
     finally:
         context.close()
 
