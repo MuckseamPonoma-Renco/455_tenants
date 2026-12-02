@@ -119,7 +119,12 @@ def _run_watchdog_step(*, poll_seconds: int, interval_seconds: int) -> dict:
 
 def _refresh_filing_snapshot():
     with get_session() as session:
-        return filing_health.snapshot(session)
+        counts = filing_health.snapshot(session)
+    if counts.get("needs_human"):
+        from packages.nyc311.handoff_alerts import dispatch
+        notice = _run_step("311 verification alert", dispatch)
+        write_automation_status(filing_health._path(), verification_alert=notice or {"state":"error"})
+    return counts
 
 
 def _watchdog_next_delay(result: object, interval_seconds: int) -> int:

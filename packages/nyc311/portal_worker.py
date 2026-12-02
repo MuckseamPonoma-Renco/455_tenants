@@ -11,6 +11,7 @@ from packages.audit import append_audit_event
 from packages.db import FilingJob, Incident, ServiceRequestCase, get_session
 from packages.nyc311.planner import (
     SUBMISSION_UNCERTAIN_JOB_STATES,
+    _payload_sha256,
     claim_next_job,
     claimed_filing_job_is_current,
     live_source_hold,
@@ -145,6 +146,15 @@ def _audit(kind: str, job_id: int, details: dict[str, Any]) -> None:
         pass
 
 
+def _visible_review_is_current(job_id, digest):
+    from packages.nyc311.planner import _filing_payload_is_current
+    with get_session() as session:
+        job = session.scalar(select(FilingJob).where(FilingJob.job_id == job_id).with_for_update())
+        return bool(job and try_filing_lock(session) and job.state == "submitting"
+                    and _payload_sha256(job) == digest and _filing_payload_is_current(session, job)
+                    and not live_source_hold(session, json.loads(job.payload_json)))
+
+
 def _submission_failure(job_id: int, exc: Exception, *, receipt=None) -> dict[str, Any]:
     unknown = receipt is not None or isinstance(exc, PortalSubmissionUncertain)
     state = "submission_unknown" if unknown else "failed"
@@ -191,6 +201,7 @@ def run_portal_filing_once(
     incident_validator: Callable[[object, Incident], bool] | None = None,
     before_submit: Callable[[], bool] | None = None,
     resume_human_job_id: int | None = None,
+    resume_payload_sha256: str | None = None,
     human_verification_timeout_seconds: int = 0,
 ) -> dict[str, Any]:
     if human_verification_timeout_seconds and headless:
@@ -209,6 +220,9 @@ def run_portal_filing_once(
             if (resumed is None or resumed.state != "awaiting_human_verification"
                     or resumed.completed_at or "final submit armed" in (resumed.notes or "")):
                 return {"ok": False, "job": None, "error": "job_not_awaiting_human_verification"}
+            if resume_payload_sha256 is not None:
+                if _payload_sha256(resumed) != resume_payload_sha256:
+                    return {"ok": False, "job": None, "error": "handoff_payload_changed"}
             # A verification hold is recorded only before the final fence. Return
             # that claim, then re-claim this exact job under the normal limits.
             _release_before_click(resumed, None)
@@ -229,6 +243,7 @@ def run_portal_filing_once(
         job_id = int(job.job_id)
         job_meta = {"job_id": job_id, "incident_id": job.incident_id}
         payload = json.loads(job.payload_json or "{}")
+        claimed_digest = _payload_sha256(job)
 
     try:
         submission = submit_elevator_complaint(
@@ -236,7 +251,9 @@ def run_portal_filing_once(
             headless=headless,
             submit_live=True,
             before_submit=lambda: _begin_submission(job_id, **scope, **({"before_submit": before_submit} if before_submit is not None else {})),
-            **({"human_verification_timeout_seconds": human_verification_timeout_seconds} if human_verification_timeout_seconds else {}),
+            **({"human_verification_timeout_seconds": human_verification_timeout_seconds,
+                "confirm_armed": lambda: _visible_review_is_current(job_id, claimed_digest)}
+               if human_verification_timeout_seconds else {}),
         )
         if not submission.service_request_number:
             raise RuntimeError("Portal submission finished without a service request number")
@@ -267,8 +284,15 @@ def run_portal_filing_once(
                     job.notes = _append_note(job.notes, f"review={exc.evidence_path}")
                 session.commit()
             state = job.state if job is not None else "missing"
-        _safe_sync_sheets()
         _audit("PORTAL_FILING_HUMAN_VERIFICATION_REQUIRED", job_id, {"state": state, "reason": exc.reason})
+        if state == "awaiting_human_verification":
+            from packages.nyc311.handoff_alerts import dispatch
+            try:
+                dispatch()
+            except Exception as error:
+                # The durable hold survives an unavailable phone or notification service.
+                _audit("PORTAL_FILING_ALERT_ERROR", job_id, {"reason": type(error).__name__})
+        _safe_sync_sheets()
         return {"ok": False, "job": job_meta, "job_id": job_id, "state": state,
                 "human_verification_required": state == "awaiting_human_verification", "reason": exc.reason}
     except PortalSubmissionCancelled as exc:

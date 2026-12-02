@@ -199,3 +199,28 @@ snapshot. Outstanding failures, exhausted attempts, pending human verification,
 overdue jobs, adapter holds and outstanding reconciliation get a separate
 filing health signal. Operators investigate individual jobs through the private
 queue. A sign-in check or tracking existing cases cannot clear this signal.
+### A complaint that needs the owner's verification
+
+The worker prepares the city form and submits an eligible report automatically
+when NYC311 allows it. When NYC311 asks a person to verify, the worker saves
+the draft information and sends a short-lived link for that report. A link
+preview only loads the app. Opening the complaint shows its source date,
+address, filing deadline and current state.
+
+To receive these notices on one phone, run
+`.venv/bin/python scripts/pair_311_alerts.py` on the installed Mac. Share the
+code privately with the owner. Open `/operator/311` on the tenant API origin.
+On iPhone use Safari's Share → Add to Home Screen, launch **311 Alerts**, enter
+the code and tap **Enable and test 311 alerts**. The code expires in 12 hours.
+Tap the resulting notification to verify delivery on the device. Pairing a new
+device replaces the previous one. A later test is available after 30 minutes.
+The service records push acceptance, device display and the owner's tap as
+separate events. Phone notification and Focus settings determine sound and banners.
+
+**Open prepared Review on the Mac** reopens the source-bound city draft in
+the signed-in Mac browser. Complete the city's verification there. Remote
+use requires access to that same Mac screen. **Reserve for phone filing**
+gives the owner the normal city form or phone number and fences the worker
+against a second submission. Enter the issued case number to reconcile it
+against the city's lookup. An expired report requires fresh tenant evidence.
+The notification contains no tenant name, address or complaint narrative.

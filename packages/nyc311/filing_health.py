@@ -29,6 +29,9 @@ def snapshot(session):
         count(and_(state == "failed", FilingJob.attempts >= cap)).label("exhausted"),
         count(state == "blocked_portal").label("blocked_adapter"),
         count(state == "awaiting_human_verification").label("needs_human"),
+        count(and_(state == "skipped",
+                   FilingJob.last_error == "NYC311 requires human CAPTCHA verification before submission",
+                   FilingJob.updated_at >= (now-timedelta(days=7)).isoformat())).label("verification_skipped_last_7d"),
         count(and_(state.in_(("pending", "claimed")), FilingJob.created_at < overdue)).label("overdue"),
     ).where(channels)).mappings().one())
     held = session.scalars(select(FilingJob).where(channels, state.in_(("submitting", "submission_unknown"))))
@@ -37,6 +40,8 @@ def snapshot(session):
         FilingJob, FilingJob.job_id == ServiceRequestCase.filing_job_id
     ).where(FilingJob.filing_channel.in_(("portal_playwright", "portal_playwright_pilot")), FilingJob.state == "submitted"))
     # Only bounded category counts and a timestamp reach the public endpoint.
+    if not counts["needs_human"]:
+        counts["verification_alert"] = {"state":"idle"}
     return write_automation_status(_path(), **counts)
 
 
@@ -65,4 +70,5 @@ def public_status():
     return {"state": state, "has_error": state not in {"observed", "reviewed_unconfirmed"}, "adapter": adapter,
             "reviewed_unconfirmed": reviewed if valid_counts else None, "unreviewed_reconciliation": unresolved,
             **{k: data.get(k) for k in ("pending", "failed", "exhausted", "blocked_adapter", "overdue",
-               "needs_human", "awaiting_reconciliation", "submitting_in_progress", "last_receipt_at", "updated_at")}}
+               "needs_human", "awaiting_reconciliation", "submitting_in_progress", "last_receipt_at", "updated_at",
+               "verification_skipped_last_7d", "verification_alert")}}

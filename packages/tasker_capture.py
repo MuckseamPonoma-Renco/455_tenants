@@ -186,6 +186,7 @@ def find_recent_cross_source_duplicate(
     ts_epoch: int | None,
     sources: tuple[str, ...],
     sender: str | None = None,
+    chat_name: str | None = None,
     require_same_witness: bool = False,
 ) -> RawMessage | None:
     if ts_epoch is None:
@@ -207,7 +208,8 @@ def find_recent_cross_source_duplicate(
             continue
         if cross_source_text_signature(row.text) == target:
             return row
-    return None
+    from packages.whatsapp.edited_alias import edited_match
+    return edited_match(session, candidates, text, sender, chat_name, ts_epoch, require_same_witness)
 
 
 def find_recent_duplicate(

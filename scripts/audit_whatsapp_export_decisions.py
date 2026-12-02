@@ -277,6 +277,7 @@ def _match_export_message(session, message: ExportMessage) -> tuple[RawMessage |
         sources=LIVE_CAPTURE_SOURCES,
         sender=message.sender,
         require_same_witness=message.require_same_witness or (exact is not None and witnessed_archive(exact)),
+        chat_name=message.chat_name,
     )
     if cross_source is not None and cross_source.message_id != message.message_id:
         if exact is None or exact.source in {"zip_import", "export"}:

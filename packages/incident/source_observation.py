@@ -114,6 +114,8 @@ def deterministic_live_observation(text: str) -> dict | None:
     No fragments, questions, forecasts, other transport, mixed clauses or
     inferred car identities are admitted. Archive paths keep model provenance.
     """
+    from packages.incident.passenger_stop import passenger_stop_observation
+    from packages.incident.rules import CURRENT_NAMED_OUTAGE
     match = re.fullmatch(
         r"\s*(?:the\s+|our\s+)?(?:(north|south)\s+(?:elevator|lift)|"
         r"(both)\s+(?:elevators|lifts)|(?:elevator|lift))\s+"
@@ -121,17 +123,24 @@ def deterministic_live_observation(text: str) -> dict | None:
         r"(out|down|not\s+working|not\s+in\s+service|working|working\s+again|back\s+in\s+service)[.!\s]*",
         text,re.I)
     ride=_direct_ride(text)
-    if not match and not ride:
-        return None
-    side=(ride.group(1) if ride else match.group(1) or match.group(2) or '').lower()
-    asset={'north':'elevator_north','south':'elevator_south','both':'elevator_both'}.get(side)
-    subject={'north':'North elevator','south':'South elevator','both':'Both elevators'}.get(side,'Elevator')
-    positive=bool(ride or match.group(3).lower() in {'working','working again','back in service'})
-    summary=(f'Tenant reported riding the {side.title()} elevator.' if ride else
-             subject + (' reported working.' if positive else ' reported unavailable.'))
-    value=bind(dict(include=True,category='elevator',asset=asset,
-        state='working_observation' if positive else 'outage',time_scope='current',certainty='stated',
-        source_quote=text.strip(),public_summary=summary,needs_review=False,context_message_ids=[]),text)
+    negative = CURRENT_NAMED_OUTAGE.fullmatch(text)
+    observation = passenger_stop_observation(text)
+    if observation is None:
+        if ride or negative:
+            side = (ride or negative).group(1).lower()
+        elif match:
+            side = (match.group(1) or match.group(2) or '').lower()
+        else:
+            return None
+        asset = {'north':'elevator_north','south':'elevator_south','both':'elevator_both'}.get(side)
+        subject = {'north':'North elevator','south':'South elevator','both':'Both elevators'}.get(side,'Elevator')
+        positive = bool(ride or (match and match.group(3).lower() in {'working','working again','back in service'}))
+        summary = (f'Tenant reported riding the {side.title()} elevator.' if ride else
+                   subject + (' reported working.' if positive else ' reported unavailable.'))
+        observation = dict(include=True, category='elevator', asset=asset,
+                           state='working_observation' if positive else 'outage', time_scope='current', certainty='stated',
+                           source_quote=text.strip(), public_summary=summary, needs_review=False, context_message_ids=[])
+    value = bind(observation, text)
     if value['review_status']!='completed':return None
     value['verification_method']='exact_statement_rule_v1'
     return value
@@ -810,6 +819,8 @@ def label(observation: dict) -> str:
 
 
 def filing_condition(observation: dict | None) -> bool:
+    from packages.incident.rules import UNAVAILABLE_OPERATION
+
     return bool(
         observation
         and observation["include"]
@@ -821,6 +832,7 @@ def filing_condition(observation: dict | None) -> bool:
         and condition_kind(observation) != "entrapment"
         and (
             observation.get("context_evidence")
+            or UNAVAILABLE_OPERATION.search(observation.get("source_quote", ""))
             or re.search(
                 r"\b(?:out|down|dead|broken|unavailable|not\s+work\w*|cannot|can['’]?t|doesn['’]?t|won['’]?t|fail\w*|stuck|stop\w*|skip\w*|clunk\w*|bounc\w*|delay\w*|only\s+one|one\s+(?:elevator|lift)|no\s+(?:elevators?|lifts?))\b",
                 observation.get("source_quote", ""),
@@ -1025,6 +1037,7 @@ def chat_aliases(name: str | None) -> set[str]:
 
 
 def alias_matches(raw, canonical) -> bool:
+    from packages.whatsapp.edited_alias import edited_equivalent
     from packages.tasker_capture import (
         cross_source_text_signature,
         normalize_tasker_capture,
@@ -1050,10 +1063,8 @@ def alias_matches(raw, canonical) -> bool:
         and raw.ts_epoch is not None
         and canonical.ts_epoch is not None
         and abs(raw.ts_epoch - canonical.ts_epoch) <= 120
-        and cross_source_text_signature(raw.text, normalize_export_annotations=True)
-        == cross_source_text_signature(
-            canonical.text, normalize_export_annotations=True
-        )
+        and (cross_source_text_signature(raw.text) == cross_source_text_signature(canonical.text)
+             or (raw.ts_epoch // 60 == canonical.ts_epoch // 60 and edited_equivalent(raw.text, canonical.text)))
     )
 
 
