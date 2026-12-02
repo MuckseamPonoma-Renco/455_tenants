@@ -160,3 +160,27 @@ def test_expired_pairing_and_removed_subscription(monkeypatch, subscription):
         "message": {"body": "fixture"},
     }
     assert push_sender.send(data, session=session) == "subscription_expired"
+
+
+def test_only_definitively_expired_push_falls_back_to_one_opted_in_text(
+    monkeypatch, subscription
+):
+    _, sub = subscription
+    push_device.enroll(push_device.start_pairing(), sub)
+    sent = []
+    clock = time.time()
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://fixture.invalid")
+    monkeypatch.setattr(handoff_alerts, "recipient", lambda: "+12125550101")
+    monkeypatch.setattr(
+        handoff_alerts,
+        "waiting",
+        lambda now: [("sample", clock + 10000, "https://fixture.invalid/operator/311")],
+    )
+    monkeypatch.setattr(
+        handoff_alerts, "send_message", lambda *args: sent.append(args) or "SMS"
+    )
+    monkeypatch.setattr(push_notices, "deliver", lambda data: "acceptance_unknown")
+    assert handoff_alerts.dispatch(clock)["delivery_errors"] and not sent
+    monkeypatch.setattr(push_notices, "deliver", lambda data: "subscription_expired")
+    assert handoff_alerts.dispatch(clock + 901)["messages_fallback"] and len(sent) == 1
+    assert handoff_alerts.dispatch(clock + 902)["accepted"] == 0 and len(sent) == 1

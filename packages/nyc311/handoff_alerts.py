@@ -132,6 +132,8 @@ def dispatch(now=None):
         records = {k: v for k, v in records.items() if v["expires"] > clock - 7 * 86400}
         accepted = 0
         displayed = 0
+        opened = 0
+        text_fallback = False
         push_errors = 0
         for revision, end, url in waiting(clock):
             stage = "reminder" if end - clock <= 7200 else "initial"
@@ -151,8 +153,14 @@ def dispatch(now=None):
                     result == "accepted" and not previous.get("accepted_at")
                 )
                 displayed += int(bool(receipt.get("shown")))
+                opened += int(bool(receipt.get("opened")))
                 push_errors += int(result not in ("accepted", "sending"))
-                continue
+                if result != "subscription_expired":
+                    continue
+                number = recipient()
+                if not number:
+                    continue
+                text_fallback = True
             key = hashlib.sha256((number + revision).encode()).hexdigest()
             record = records.setdefault(key, {"expires": end})
             delivery = record.get(stage, {})
@@ -183,6 +191,8 @@ def dispatch(now=None):
             "accepted": accepted,
             "transport": "web_push" if device else "Messages",
             "displayed": displayed,
+            "opened": opened,
+            "messages_fallback": text_fallback,
             "delivery_errors": push_errors
             + sum(
                 any(r.get(k, {}).get("error") for k in ("initial", "reminder"))
