@@ -176,3 +176,45 @@ def authorize_device(secret):
     ):
         raise PermissionError("This phone must be paired again")
     return device
+
+
+def _safari_check_signature(browser, expires, via_alert):
+    purpose = "notification" if via_alert else "setup"
+    return hmac.new(
+        bytes.fromhex(browser["credential"]),
+        f"311 Safari {purpose} v1|{expires}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def safari_setup(device, *, via_alert=False):
+    browser = device["browser"]
+    expires = int(time.time()) + 3600
+    signature = _safari_check_signature(browser, expires, via_alert)
+    prefix = "checkgo.a" if via_alert else "check"
+    return {
+        "url": f"/phone-311/start#{prefix}.{expires}.{signature}",
+        "checked_at": browser.get("safari_checked_at"),
+        "notification_checked_at": browser.get("safari_notification_checked_at"),
+    }
+
+
+def record_safari_setup(ticket):
+    match = re.fullmatch(r"(a\.)?(\d{10})\.([0-9a-f]{64})", ticket)
+    with edit("device") as data:
+        browser = data.get("browser")
+        now = time.time()
+        if (
+            not match
+            or not browser
+            or not now < int(match[2]) <= now + 3600
+            or not hmac.compare_digest(
+                _safari_check_signature(browser, match[2], bool(match[1])), match[3]
+            )
+        ):
+            raise PermissionError("This Safari setup link expired.")
+        if browser.get("safari_check_id") != digest(ticket):
+            browser.update(safari_check_id=digest(ticket), safari_checked_at=now)
+            if match[1]:
+                browser["safari_notification_checked_at"] = now
+        return {"checked_at": browser["safari_checked_at"]}

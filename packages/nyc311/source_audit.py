@@ -36,6 +36,7 @@ def apply_reviewed_claim_annotations(
         for case in cases:
             raw = json.loads(case.raw_status_json or "{}")
             raw["source_audit"] = {
+                **(raw["source_audit"] if isinstance(raw.get("source_audit"),dict) else {}),
                 "verdict": review["claim_verdict"],
                 "reason": review["reason"],
                 "filing_payload_sha256": review["payload_sha256"],

@@ -104,6 +104,12 @@ def open_mac(job_id, revision):
 def open_review(job_id: int, authorization: str | None = Header(default=None)):
     with get_session() as s:
         job = access(s, job_id, authorization)
+        if handoff.owner_history.is_history(job):
+            raise HTTPException(
+                409,
+                "Open this owner-requested historical report on the phone.",
+                headers=HEADERS,
+            )
         try:
             handoff.actionable(s, job, time.time())
         except ValueError as exc:

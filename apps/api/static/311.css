@@ -8,4 +8,5 @@ button,input{font:inherit}button{border:0;border-radius:.35rem;padding:.65rem .9
 button:disabled{opacity:.6}summary,a{cursor:pointer;color:#125b62}form{margin-top:1rem}
 input[type=text]{display:block;width:min(17rem,95%);margin:.4rem 0;padding:.45rem}
 .attest{display:block;font-weight:400;margin:.8rem 0}#error{color:#a12318}
+a.action{display:inline-block;border-radius:.35rem;padding:.65rem .95rem;background:#145952;color:white;text-decoration:none}
 @media(prefers-color-scheme:dark){body{background:#142026;color:#e9efef}main{background:#1c2b31}dt{color:#aebfc2}a,summary{color:#91d9ce}#error{color:#ffa99b}}

@@ -3178,7 +3178,15 @@ def _observation_update_rows(incidents, raw_map, case_map, allowed_chat_names,
             elif observation['category']=='elevator':
                 related=[]
                 for case in cases:
-                    if (_case_status_payload(case).get('source_audit') or {}).get('verdict') in {'unsupported','unverifiable'}:
+                    audit=_case_status_payload(case).get('source_audit') or {}
+                    if not isinstance(audit,dict):continue
+                    if audit.get('verdict') in {'unsupported','unverifiable'}:
+                        continue
+                    anchor=audit.get('public_anchor')
+                    if anchor is not None:
+                        if (isinstance(anchor,dict) and anchor.get('message_id')==message_id
+                                and anchor.get('source_sha256')==observations.source_hash(raw.text or '')):
+                            related.append(case)
                         continue
                     description=_filed_case_description(case,filing_jobs_by_id or {})
                     kind=observations.condition_kind({'category':'elevator','state':'malfunction','source_quote':description,'public_summary':''})
