@@ -129,11 +129,14 @@ def view(session, job, now):
         from packages.nyc311.phone_browser import tag
 
         payload = json.loads(job.payload_json)
+        safari_tab = tag(job, "Safari tab")
         base.update(
             owner_filing=True,
-            safari_filing=bool(tag(job, "Safari tab")),
+            safari_filing=bool(safari_tab),
+            safari_review_ready=bool(safari_tab and tag(job, "Safari review ready") == safari_tab),
             phone_receipt_pending=bool(tag(job, "Safari city receipt")),
-            can_file=not tag(job, "Safari tab")
+            can_file=job.state == "submitting"
+            and not safari_tab
             and now < end
             and source_still_supports(session, job, now),
         )
@@ -197,6 +200,17 @@ def phone_work(session, now):
                 }
             )
     return work
+
+
+def last_verified_safari_case(session):
+    # The Safari reconciler assigns this source only after the city's independent lookup.
+    return session.scalar(
+        select(ServiceRequestCase.service_request_number)
+        .join(FilingJob, ServiceRequestCase.filing_job_id == FilingJob.job_id)
+        .where(ServiceRequestCase.source == "owner_safari_receipt", FilingJob.state == "submitted")
+        .order_by(ServiceRequestCase.id.desc())
+        .limit(1)
+    )
 
 
 def reserve_for_phone(session, job, now):

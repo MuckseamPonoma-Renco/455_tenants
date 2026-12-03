@@ -24,6 +24,58 @@ SUMMARY = "/sr-summary/?id=20dd55da-2222-4444-8888-123456789012"
 NUMBER = "311-12345678"
 
 
+def test_city_router_opens_what_after_the_filing_tab_is_ready(client, monkeypatch):
+    monkeypatch.setenv("PUBLIC_BASE_URL", TENANT)
+    bundle = client.get("/phone-311/311-review.user.js").text
+    # Model a tab already reserved by the phone. No city or worker network requests
+    # are allowed. The assertion observes the first real form choice in what().
+    init = """const GM = {
+      getTab: async () => ({tenant311Review: "fixture-tab"}),
+      getValue: async () => ({job: 1, form: {expires: Date.now() / 1000 + 300}}),
+      listValues: async () => {window.helperStarted = true; return [];},
+    };""" + bundle
+    entry = CITY + "/servicerequest-create/"
+
+    def serve_entry(route):
+        if route.request.url == entry:
+            route.fulfill(
+                content_type="text/html", body="<a href='/SignOut'>Sign out</a><main></main>"
+            )
+        else:
+            route.abort()
+
+    with sync_playwright() as pw:
+        executable = Path(
+            os.environ.get("TENANT_TEST_WEBKIT_EXECUTABLE", pw.webkit.executable_path)
+        )
+        if not executable.is_file():
+            pytest.skip("WebKit browser is unavailable")
+        browser = pw.webkit.launch(executable_path=str(executable))
+        try:
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.route("**/*", serve_entry)
+            page.add_init_script(init)
+            page.goto(entry)
+            page.wait_for_function("window.helperStarted")
+            # The city changes the route in the same document after DOMContentLoaded.
+            page.evaluate("""() => {
+              history.replaceState(null, "", "/servicerequest-create/What");
+              document.querySelector("main").innerHTML = `
+                <h1>Elevator or Escalator Not Working or Defective</h1>
+                <button role="combobox" aria-owns="listbox-n311_additionaldetailsid">Details</button>
+                <div id="listbox-n311_additionaldetailsid">
+                  <button role="option">Bldg w/ Multiple Devices</button>
+                </div>`;
+              const option = document.querySelector("[role=option]");
+              option.onclick = () => option.setAttribute("aria-selected", "true");
+            }""")
+            expect(page.get_by_role("option")).to_have_attribute(
+                "aria-selected", "true", timeout=4000
+            )
+        finally:
+            browser.close()
+
+
 def notification_destination(page, worker, payload):
     # Exercise the delivered worker script. The OS display/window boundary is
     # intercepted, while its first-party receipt and tap POSTs use the actual API.
@@ -41,6 +93,37 @@ def notification_destination(page, worker, payload):
     }""".replace("WORKER", worker),
         payload,
     )
+
+
+def test_receipt_entry_is_available_after_choosing_manual_filing(client, held):
+    jid, auth, _ = held
+
+    def serve_card(route):
+        req = route.request
+        url = urlsplit(req.url)
+        if url.hostname != "fixture.invalid":
+            route.abort()
+            return
+        response = client.request(req.method, url.path, headers=req.headers, content=req.post_data)
+        route.fulfill(status=response.status_code, headers=dict(response.headers), body=response.content)
+
+    with sync_playwright() as pw:
+        if not Path(pw.chromium.executable_path).is_file():
+            pytest.skip("Chromium browser is unavailable")
+        browser = pw.chromium.launch()
+        try:
+            page = browser.new_page()
+            page.route("**/*", serve_card)
+            proof = auth["Authorization"].removeprefix("Bearer ")
+            page.goto(f"{TENANT}/operator/311#{jid}.{proof}")
+            expect(page.get_by_role("link", name="Open prefilled NYC311 form")).to_be_visible()
+            expect(page.locator("#receipt")).to_be_hidden()
+            page.get_by_text("File manually", exact=True).click()
+            page.get_by_role("button", name="Switch to manual filing").click()
+            expect(page.get_by_role("button", name="Verify and save receipt")).to_be_visible()
+            expect(page.get_by_role("link", name="Open Safari to continue")).to_be_hidden()
+        finally:
+            browser.close()
 
 
 @pytest.mark.parametrize(
@@ -78,13 +161,17 @@ def test_icon_to_human_city_review_and_verified_case(
         f"<section><label>{k}</label><br><span>{escape(v)}</span></section>"
         for k, v in fields.items()
     )
-    done = (
-        f"location.assign('{SUMMARY}')"
-        if advances
-        else "document.querySelector('#final').disabled=false"
-    )
+    same_document = engine == "webkit" and not advances
+    finish = f"location.assign('{SUMMARY}')"
+    if same_document:
+        finish = (
+            f"history.pushState(null,'','{SUMMARY}');"
+            f"document.body.innerHTML='<h1>City confirmation</h1><p>Service Request Number: {NUMBER}</p>'"
+        )
+    done = finish if advances else "document.querySelector('#final').disabled=false"
+    disabled = "" if engine == "webkit" and not advances else "disabled"
     review += f"""<button onclick="{done}">Complete fixture verification</button>
-        <button id="final" disabled onclick="sessionStorage.setItem('final-clicks',Number(sessionStorage.getItem('final-clicks')||0)+1);location.assign('{SUMMARY}')">Complete and Submit</button>"""
+        <button id="final" {disabled} onclick="sessionStorage.setItem('owner-click',event.isTrusted);sessionStorage.setItem('final-clicks',Number(sessionStorage.getItem('final-clicks')||0)+1);{finish}">Complete and Submit</button>"""
 
     def official_lookup(*_, **__):
         now = datetime.now(ZoneInfo("America/New_York")).strftime("%m/%d/%Y, %I:%M %p")
@@ -138,6 +225,7 @@ def test_icon_to_human_city_review_and_verified_case(
         opts = args[0]
         url = urlsplit(opts["url"])
         assert opts["url"].startswith(TENANT + "/operator/")
+        assert not url.path.endswith("/safari/submit-permission")
         if url.path == "/operator/311-push/safari-checked":
             setup_page_states.append(args[1])
         elif url.path.endswith("/safari/review-ready"):
@@ -272,32 +360,76 @@ def test_icon_to_human_city_review_and_verified_case(
                 city = page
             else:
                 page.goto(TENANT + "/operator/311")
-                link = page.get_by_role("link", name="Review in iPhone Safari")
+                expect(page.locator("#description")).to_have_text(real_view["description"])
+                expect(page.locator("#address")).to_have_text(real_view["address"])
+                link = page.get_by_role("link", name="Open prefilled NYC311 form")
                 expect(link).to_have_attribute("data-tap-ready", "true", timeout=10000)
                 with context.expect_page() as opened:
                     link.click()
                 city = opened.value
             expect(
-                city.get_by_text("Complete NYC311’s verification here.", exact=False)
+                city.get_by_text("Complete NYC311’s verification", exact=False)
             ).to_be_visible(timeout=15000)
             assert not any(path == "/sr-summary/" for path in visits)
+            # Reopening 311 Alerts must show the prepared complaint, without offering to
+            # start another city tab or asking the owner to transcribe a receipt.
+            card = context.new_page()
+            card.goto(TENANT + "/operator/311")
+            expect(card.locator("#description")).to_have_text(real_view["description"])
+            expect(card.locator("#status")).to_contain_text("ready in your original NYC311 Safari tab")
+            expect(card.locator("#receipt")).to_be_hidden()
+            expect(card.locator("#safari-review")).to_be_hidden()
+            # A second Safari tab can direct the owner back, but cannot reserve
+            # another draft or open a second city form.
+            existing_visits = list(visits)
+            with context.expect_page() as returning:
+                card.get_by_role("link", name="Open Safari to continue").click()
+            other = returning.value
+            expect(other.locator("#helper-state")).to_contain_text("choose your original NYC311 tab")
+            expect(other.locator("#start-review")).to_be_hidden()
+            assert visits == existing_visits
+            other.close()
+            city.bring_to_front()
             city.get_by_role("button", name="Complete fixture verification").click()
+            if not advances:
+                final = city.get_by_role("button", name="Complete and Submit")
+                expect(final).to_be_enabled()
+                if engine == "chromium":
+                    description = city.locator("section").filter(
+                        has=city.get_by_text("Description", exact=True)
+                    ).locator("span")
+                    description.evaluate("(el) => {el.textContent='Changed after review';}")
+                    final.click()
+                    expect(city.locator("#tenant311-note")).to_contain_text("different value for Description")
+                    assert city.evaluate("sessionStorage.getItem('final-clicks')") is None
+                    description.evaluate("(el,text) => {el.textContent=text;}", real_view["description"])
+                final.click()
             expect(
                 city.get_by_text("The Mac has the receipt", exact=False)
             ).to_be_visible(timeout=12000)
             assert city.evaluate(
                 "Number(sessionStorage.getItem('final-clicks')||0)"
             ) == int(not advances)
-            assert visits.count("/sr-summary/") == 1
+            assert city.evaluate("sessionStorage.getItem('owner-click')") == (
+                None if advances else "true"
+            )
+            assert visits.count("/sr-summary/") == int(not same_document)
             assert len(filing_page_states) == 1
             assert filing_page_states[0] in {"interactive", "complete"}
             assert not any("Bearer " in url for url in visits)
             assert not values or set(values) == {"last-setup-check"}
+            card.bring_to_front()
+            card.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            expect(card.locator("#status")).to_contain_text(NUMBER, timeout=5000)
+            expect(card.locator("#receipt")).to_be_hidden()
+            card.goto(TENANT + "/operator/311")
+            expect(card.locator("#status")).to_contain_text(NUMBER)
         finally:
             browser.close()
     assert client.get(f"/operator/311/{jid}", headers=auth).json()["receipt"] == NUMBER
     assert client.get("/operator/311-push/work", headers=private).json() == {
-        "items": []
+        "items": [],
+        "last_verified_case": NUMBER,
     }
     with get_session() as s:
         assert s.query(ServiceRequestCase).count() == s.query(FilingJob).count() == 1

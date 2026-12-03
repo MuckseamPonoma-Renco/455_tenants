@@ -27,16 +27,22 @@ async function refresh() {
   clearTimeout(timer);
   const v=await request();
   const messages={
-    owner_history_ready:"Your combined historical complaint is ready for review.",
-    awaiting_human_verification:"NYC311 needs a person to complete verification.",
+    owner_history_ready:"Check the filled details, then open NYC311 to verify and submit. The case number returns automatically.",
+    awaiting_human_verification:"Open the filled form to complete NYC311’s verification and submit. The case number returns automatically.",
     claimed:"The worker is preparing or checking the city Review page.",
     submitting:"Submission is in progress. Wait for the receipt.",
     submission_unknown:"The outcome requires receipt reconciliation.",
     skipped:"This report is no longer current. A new observation is needed.",
-    submitted:"NYC311 issued receipt "+(v.receipt || "(awaiting readback)")+"."
+    submitted:v.receipt ? "Verified NYC311 case "+v.receipt+"." : "Checking the city receipt."
   };
-  el("status").textContent=v.phone_receipt_pending ? "NYC311 issued a number. The Mac is verifying it with the city." :
-    v.safari_filing ? "Continue in the original NYC311 Safari tab. Its issued number will be verified automatically." :
+  el("heading").textContent=v.state==="submitted" ? "Your 311 receipt" :
+    v.owner_filing && !v.safari_filing ? "Your manual 311 filing" : "Your prepared 311 complaint";
+  const windowOpen=Date.now()<Date.parse(v.expires);
+  el("status").textContent=v.phone_receipt_pending ? "NYC311 issued a number. Checking it against the city record." :
+    v.state==="submission_unknown" ? messages.submission_unknown :
+    v.safari_filing && !windowOpen ? "The filing window has ended. Keep the original city tab for its receipt." :
+    v.safari_review_ready ? "Your filled form is ready in your original NYC311 Safari tab. Complete verification and tap Complete and Submit there. The case number will appear here." :
+    v.safari_filing ? "Your complaint is open in Safari. Choose the existing NYC311 tab to continue. Its case number will appear here automatically." :
     v.owner_filing ? "You have reserved this complaint for phone filing." :
     (v.state==="awaiting_human_verification" && !v.can_open ? "The report needs fresh evidence or another review before filing." :
     (messages[v.state] || "This complaint is no longer available for this action."));
@@ -48,11 +54,16 @@ async function refresh() {
     el("expires").textContent=format(v.expires);
   }
   el("automatic").hidden=!v.can_open;
+  el("safari-open").hidden=!v.can_open;
   el("open").hidden=el("mac-help").hidden=v.mac_available===false;
-  if(v.can_open) el("safari-review").href="/phone-311/start#"+match[1]+"."+match[2];
-  el("manual").hidden=!v.owner_filing;
+  const safariUrl="/phone-311/start#"+match[1]+"."+match[2];
+  if(v.can_open) el("safari-review").href=safariUrl;
+  const activeSafari=v.safari_filing && v.state==="submitting" && !v.phone_receipt_pending && windowOpen;
+  el("safari-active").hidden=!activeSafari;
+  if(activeSafari) el("safari-return").href=safariUrl;
+  el("manual").hidden=!v.owner_filing || v.safari_filing || v.phone_receipt_pending;
   el("routes").hidden=!v.can_file;
-  if (v.phone_receipt_pending || ["claimed","submitting","awaiting_human_verification"].includes(v.state))
+  if (v.phone_receipt_pending || ["claimed","submitting","submission_unknown","owner_history_ready","awaiting_human_verification"].includes(v.state))
     timer=setTimeout(()=>run(refresh),15000);
 }
 async function run(fn) {
@@ -96,7 +107,12 @@ async function enableSafariTap() {
 }
 if (match) {
   run(refresh);enableSafariTap().catch(()=>{});
-  document.addEventListener("visibilitychange",()=>{if(!document.hidden) enableSafariTap().catch(()=>{});});
+  document.addEventListener("visibilitychange",()=>{
+    if(!document.hidden) {
+      run(refresh);
+      enableSafariTap().catch(()=>{});
+    }
+  });
 }
 else {
   el("heading").textContent="311 Alerts";

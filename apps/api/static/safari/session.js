@@ -116,82 +116,87 @@ async function deliverReceipt(receipt) {
 async function onReview() {
   await waitFor(() => submitButton(), "Complete and Submit");
   review(state.form, state.weather);
-  const ends = Math.min(state.form.expires * 1000, Date.now() + 15 * 60000);
-  let waitingForEnabledControl = !enabled(submitButton());
-  let anotherSubmit = false,
-    ownClick = false;
-  function seenSubmit(event) {
-    const button = submitButton();
-    if (ownClick || !button) return;
-    if (
-      event.target === button ||
-      button.contains(event.target) ||
-      (event.type === "submit" && event.target.contains(button))
-    ) {
-      anotherSubmit = true;
-      state.requested = true;
-      persist().catch(() => {});
+  let confirmed = false;
+  let checkFailure = "";
+  let validatedClick = false;
+  let checking = false;
+  async function confirmReview() {
+    if (confirmed || checking || step() !== creation("review")) return;
+    checking = true;
+    try {
+      await api("/safari/review-ready", { attempt: state.attempt });
+      confirmed = true;
+      if (step() === creation("review")) {
+        message(state.requested
+          ? "Keep this tab open for the city receipt. Its number returns to 311 Alerts automatically."
+          : "Complete NYC311’s verification. If Review stays open, tap Complete and Submit once. Keep this tab open for your case number.");
+      }
+    } catch (error) {
+      checkFailure = error.message || "311 Alerts could not confirm the prepared form.";
+      if (step() === creation("review")) message(checkFailure);
+    } finally {
+      checking = false;
     }
   }
-  document.addEventListener("click", seenSubmit, true);
-  document.addEventListener("submit", seenSubmit, true);
+  function seenSubmit(event) {
+    const button = submitButton();
+    if (!button) return;
+    const finalClick = event.type === "click" && button.contains(event.target);
+    const nativeSubmit = event.type === "submit" && event.target.contains(button);
+    if (!finalClick && !nativeSubmit) return;
+    if (nativeSubmit && validatedClick) return; // The native submit can be part of this click.
+    // Let NYC311 process the owner's gesture. Recheck the displayed source fields
+    // synchronously, before the city's click or submit handlers run.
+    try {
+      if (!confirmed) {
+        void confirmReview();
+        throw Error(checkFailure || "311 Alerts is checking the prepared form.");
+      }
+      if (Date.now() >= state.form.expires * 1000) throw Error("This complaint’s filing window has ended.");
+      review(state.form, state.weather);
+    } catch (error) {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      message(error.message);
+      return;
+    }
+    if (finalClick) {
+      validatedClick = true;
+      setTimeout(() => { validatedClick = false; }, 0);
+    }
+    if (state.requested) return;
+    state.requested = true;
+    persist().catch(() => {});
+  }
   if (!state.reviewed) {
     state.reviewed = true;
     state.previous = priorNumbers();
     await persist();
   }
-  await api("/safari/review-ready", { attempt: state.attempt });
-  // Read only the city's ordinary Submit control. The owner handles any
-  // verification in the city page. Never enter or interact with challenge frames.
-  const challengeVisible = () =>
-    [...document.querySelectorAll("iframe")].some(
-      (f) => visible(f) && /captcha|verification/i.test(f.title + " " + f.src),
-    );
-  if (step() === creation("review"))
-    message(
-      !waitingForEnabledControl && challengeVisible()
-        ? "Complete NYC311’s verification here. If NYC311 keeps Complete and Submit enabled throughout, tap it once. 311 Alerts will save the city receipt."
-        : "Complete NYC311’s verification here. Keep this tab open while 311 Alerts finishes your complaint.",
-    );
-  while (step() === creation("review") && Date.now() < ends) {
-    if (!enabled(submitButton())) waitingForEnabledControl = true;
-    if (
-      !state.requested &&
-      enabled(submitButton()) &&
-      (waitingForEnabledControl || !challengeVisible())
-    ) {
-      if (document.hidden) {
-        await sleep(300);
-        continue;
-      }
-      review(state.form, state.weather);
-      state.requested = true;
-      await persist();
-      await api("/safari/submit-permission", { attempt: state.attempt });
-      if (step() !== creation("review")) break;
-      if (anotherSubmit) continue;
-      review(state.form, state.weather);
-      const submit = submitButton();
-      if (!enabled(submit))
-        throw Error(
-          "The city form changed. Check this tab for a receipt before trying anything else.",
-        );
-      ownClick = true;
-      try {
-        submit.click();
-      } finally {
-        ownClick = false;
-      }
-      message("Waiting for NYC311’s case number. Keep this tab open.");
+  document.addEventListener("click", seenSubmit, true);
+  document.addEventListener("submit", seenSubmit, true);
+  window.addEventListener("online", confirmReview);
+  document.addEventListener("visibilitychange", confirmReview);
+  try {
+    await confirmReview();
+    // The city can navigate to its summary on verification or on native Submit.
+    // A full navigation starts a new helper with the same saved review.
+    if (step() === creation("review")) {
+      await new Promise((resolve) => {
+        const observer = new MutationObserver(() => {
+          if (step() === creation("review")) return;
+          observer.disconnect();
+          resolve();
+        });
+        observer.observe(document, { childList: true, characterData: true, subtree: true });
+      });
     }
-    await sleep(250);
+  } finally {
+    document.removeEventListener("click", seenSubmit, true);
+    document.removeEventListener("submit", seenSubmit, true);
+    window.removeEventListener("online", confirmReview);
+    document.removeEventListener("visibilitychange", confirmReview);
   }
-  document.removeEventListener("click", seenSubmit, true);
-  document.removeEventListener("submit", seenSubmit, true);
-  if (step() === creation("review"))
-    throw Error(
-      "The city has not shown a receipt. Keep this tab for verification or reconciliation.",
-    );
 }
 async function city() {
   if (!state) return;
@@ -235,6 +240,15 @@ async function city() {
     await sendReceipt(state.receipt);
     return;
   }
+  const formSteps = ["what", "where", "who", "review"];
+  if (step() === "/servicerequest-create") {
+    // NYC311 loads the form document before its router selects the active step.
+    await waitFor(
+      () => formSteps.some((name) => step() === creation(name)) || step() === "/sr-summary",
+      "the city complaint step",
+      30000,
+    );
+  }
   if (step() === "/sr-summary" && state.reviewed) {
     const result = await waitFor(
       () => cityReceipt(state.previous),
@@ -264,7 +278,7 @@ async function city() {
     await press(action, "the city elevator report link");
     await waitFor(() => step() === creation("what"), "the city What page", 20000);
   }
-  for (const name of ["what", "where", "who", "review"]) {
+  for (const name of formSteps) {
     if (step() !== creation(name)) continue;
     if (state.reviewed && name !== "review")
       throw Error(
@@ -359,6 +373,17 @@ async function bridge() {
     await forget();
     return;
   }
+  if (info.safari_filing && (!state.form || state.reviewed || state.requested || info.phone_receipt_pending)) {
+    document.getElementById("helper-setup").open = false;
+    if (info.phone_receipt_pending)
+      message("The city issued a receipt. Return to 311 Alerts for its verified number.");
+    else if (state.form)
+      message("Use Safari’s Back button to return to the city review or confirmation in this tab.");
+    else
+      message("In Safari’s tab overview, choose your original NYC311 tab. The prepared form and its receipt belong to that tab.");
+    if (!state.form) await forget();
+    return;
+  }
   if (!info.can_open && !state.form)
     throw Error("This complaint is no longer waiting for a new phone review.");
   document.getElementById("helper-setup").open = false;
@@ -369,6 +394,7 @@ async function bridge() {
       " New York time.",
   );
   const start = document.getElementById("start-review");
+  if (state.form) start.textContent = "Continue preparing this complaint";
   start.hidden = false;
   async function prepare(fromTap) {
     const body = { attempt: state.attempt, ...(fromTap ? { tap: state.tap } : {}) };
