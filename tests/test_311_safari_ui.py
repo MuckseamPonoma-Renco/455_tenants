@@ -111,6 +111,12 @@ def test_icon_to_human_city_review_and_verified_case(
     setup = client.get("/operator/311-push/safari-setup", headers=private).json()["url"]
     bundle = client.get("/phone-311/311-review.user.js").text
     values, tabs, visits = {}, {}, []
+    setup_page_states = []
+    filing_page_states = []
+    run_at = next(
+        line.split()[-1] for line in bundle.splitlines() if line.startswith("// @run-at ")
+    )
+    assert run_at in {"document-start", "document-end"}
 
     def gm(source, method, args):
         tab = source["page"]
@@ -132,6 +138,10 @@ def test_icon_to_human_city_review_and_verified_case(
         opts = args[0]
         url = urlsplit(opts["url"])
         assert opts["url"].startswith(TENANT + "/operator/")
+        if url.path == "/operator/311-push/safari-checked":
+            setup_page_states.append(args[1])
+        elif url.path.endswith("/safari/review-ready"):
+            filing_page_states.append(args[1])
         res = client.request(
             opts["method"],
             url.path,
@@ -146,12 +156,14 @@ def test_icon_to_human_city_review_and_verified_case(
     if(scoped && self===top) {
       const GM={};
       for(const method of ['getTab','saveTab','getValue','setValue','deleteValue','listValues']) GM[method]=(...args)=>phoneGM(method,args);
-      GM.xmlHttpRequest=o=>phoneGM('request',[{method:o.method,url:o.url,headers:o.headers,data:o.data}]).then(o.onload,o.onerror);
+      GM.xmlHttpRequest=o=>phoneGM('request',[{method:o.method,url:o.url,headers:o.headers,data:o.data},document.readyState]).then(o.onload,o.onerror);
       const boot=()=>{BUNDLE_VALUE};
-      document.addEventListener('DOMContentLoaded',boot,{once:true});
+      if(START_EARLY || document.readyState!=='loading') boot();
+      else document.addEventListener('DOMContentLoaded',boot,{once:true});
     }""".replace("TENANT_VALUE", json.dumps(TENANT))
         .replace("CITY_VALUE", json.dumps(CITY))
         .replace("DEVICE_VALUE", json.dumps(device))
+        .replace("START_EARLY", json.dumps(run_at == "document-start"))
         .replace("BUNDLE_VALUE", bundle)
     )
 
@@ -169,12 +181,18 @@ def test_icon_to_human_city_review_and_verified_case(
             )
         elif url.hostname == "portal.311.nyc.gov":
             assert request.request.method == "GET"
+            if url.path == "/slow-setup-footer.js":
+                # Leave the parser waiting after the signed-in heading is visible.
+                # Navigating back to the tenant site cancels the request.
+                return
             visits.append(url.path)
             page = {
                 "/article/": article,
                 "/servicerequest-create/Review": review,
                 "/sr-summary/": f"<h1>City confirmation</h1><p>Service Request Number: {NUMBER}</p>",
             }.get(url.path)
+            if visits == ["/article/"]:
+                page += '<script src="/slow-setup-footer.js"></script>'
             if page:
                 request.fulfill(body=page, content_type="text/html")
             else:
@@ -204,12 +222,13 @@ def test_icon_to_human_city_review_and_verified_case(
             page = context.new_page()
             page.goto(TENANT + setup)
             page.get_by_role("button", name="Check Safari on NYC311").click(
-                timeout=7000
+                timeout=7000, no_wait_after=True
             )
             expect(
                 page.get_by_text("Safari ran the helper on both sites.", exact=False)
             ).to_be_visible()
             assert visits == ["/article/"]
+            assert setup_page_states == ["loading"]
             assert client.get(
                 "/operator/311-push/safari-setup", headers=private
             ).json()["checked_at"]
@@ -270,6 +289,8 @@ def test_icon_to_human_city_review_and_verified_case(
                 "Number(sessionStorage.getItem('final-clicks')||0)"
             ) == int(not advances)
             assert visits.count("/sr-summary/") == 1
+            assert len(filing_page_states) == 1
+            assert filing_page_states[0] in {"interactive", "complete"}
             assert not any("Bearer " in url for url in visits)
             assert not values or set(values) == {"last-setup-check"}
         finally:

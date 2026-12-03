@@ -2,6 +2,17 @@ if (window.top !== window.self || ![TENANT, CITY].includes(location.origin)) ret
 const tab = (await GM.getTab()) || {};
 let handle = tab.tenant311Review;
 let state = handle ? await GM.getValue("review-" + handle, null) : null;
+const elevatorArticle =
+  location.origin === CITY &&
+  step() === "/article" &&
+  new URL(location.href).searchParams.get("kanumber") === "KA-02015";
+// The city can show the signed-in heading while a footer script still blocks parsing.
+// Only the setup check can proceed at that point. Filing still waits for the complete DOM.
+if (document.readyState === "loading" && !(elevatorArticle && state?.setupTicket)) {
+  await new Promise((resolve) => {
+    document.addEventListener("DOMContentLoaded", resolve, { once: true });
+  });
+}
 const persist = () => GM.setValue("review-" + handle, state);
 const forget = async () => {
   if (handle) await GM.deleteValue("review-" + handle);
@@ -198,8 +209,7 @@ async function city() {
       location.assign(ARTICLE);
       return;
     }
-    if (step() !== "/article" || new URL(location.href).searchParams.get("kanumber") !== "KA-02015")
-      return;
+    if (!elevatorArticle) return;
     await waitFor(
       () =>
         [...document.querySelectorAll("h1,h2,h3,h4,button,[role=heading]")].some(
