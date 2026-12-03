@@ -27,8 +27,8 @@ async function refresh() {
   clearTimeout(timer);
   const v=await request();
   const messages={
-    owner_history_ready:"Your complaint details are ready.",
-    awaiting_human_verification:"Your complaint details are ready for city verification.",
+    owner_history_ready:"Check the filled details, then open NYC311 to verify and submit. The case number returns automatically.",
+    awaiting_human_verification:"Open the filled form to complete NYC311’s verification and submit. The case number returns automatically.",
     claimed:"The worker is preparing or checking the city Review page.",
     submitting:"Submission is in progress. Wait for the receipt.",
     submission_unknown:"The outcome requires receipt reconciliation.",
@@ -54,6 +54,7 @@ async function refresh() {
     el("expires").textContent=format(v.expires);
   }
   el("automatic").hidden=!v.can_open;
+  el("safari-open").hidden=!v.can_open;
   el("open").hidden=el("mac-help").hidden=v.mac_available===false;
   const safariUrl="/phone-311/start#"+match[1]+"."+match[2];
   if(v.can_open) el("safari-review").href=safariUrl;
