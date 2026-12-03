@@ -6,7 +6,7 @@
 <link rel="stylesheet" href="/operator/311.css"><script src="/operator/311.js" defer></script>
 <script src="/operator/311-pair.js" defer></script>
 </head><body><main>
-<h1 id="heading">Review a 311 complaint</h1>
+<h1 id="heading">Your prepared 311 complaint</h1>
 <p id="status" role="status" aria-live="polite">Checking this link…</p>
 <section id="details" hidden><dl>
 <dt>Complaint</dt><dd id="description"></dd>
@@ -15,13 +15,14 @@
 <dt>File by</dt><dd id="expires"></dd></dl></section>
 <section id="automatic" hidden>
 <p id="case-safari-setup" hidden><a target="_blank" rel="external noopener noreferrer">Set up this phone’s Safari helper</a></p>
-<p><a class="action" id="safari-review" target="_blank" rel="external noopener noreferrer">Review in iPhone Safari</a></p>
-<p>Safari prepares the city form on this phone. Complete NYC311’s verification there and keep the tab open for its case number.</p>
+<p><a class="action" id="safari-review" target="_blank" rel="external noopener noreferrer">Open prefilled NYC311 form</a></p>
+<p>In Safari, check the filled details, complete the city’s verification and tap Complete and Submit. The city’s case number returns automatically.</p>
 <button id="open">Open prepared Review on the Mac</button>
 <p id="mac-help">Complete the verification in the city window. The worker checks the report again, submits it and saves the receipt. From a phone, this option requires access to the Mac screen.</p>
-<details><summary>File from this phone instead</summary>
-<p>Reserve the complaint first. You take responsibility for submitting it once and returning its city receipt. The background worker will leave it with you.</p>
-<button id="phone">Reserve for phone filing</button></details></section>
+<details><summary>File manually</summary>
+<p>Choose this option to contact NYC311 yourself and enter the number it gives you.</p>
+<button id="phone">Switch to manual filing</button></details></section>
+<p id="safari-active" hidden><a class="action" id="safari-return" target="_blank" rel="external noopener noreferrer">Open Safari to continue</a></p>
 <section id="manual" hidden>
 <div id="routes"><p>Use the complaint details above to file once.</p>
 <a href="tel:+12126399675">Call NYC311</a> · <a href="https://portal.311.nyc.gov/article/?kanumber=KA-02015" target="_blank" rel="noreferrer noopener">Open the official city form</a></div>

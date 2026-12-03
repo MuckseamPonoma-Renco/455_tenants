@@ -134,7 +134,12 @@ def phone_work(authorization: str | None = Header(default=None)):
     def action():
         push_device.authorize_device(bearer(authorization))
         with get_session() as session:
-            return {"items": handoff.phone_work(session, time.time())}
+            items = handoff.phone_work(session, time.time())
+            if not items:
+                number = handoff.last_verified_safari_case(session)
+                if number:
+                    return {"items": [], "last_verified_case": number}
+            return {"items": items}
 
     return response(action)
 

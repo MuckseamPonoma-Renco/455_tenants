@@ -50,7 +50,7 @@ if (!match) {
   }
 
   async function loadWork() {
-    const {items} = await api("work", device);
+    const {items, last_verified_case} = await api("work", device);
     const list = el("work-list");
     list.replaceChildren();
     list.hidden = true;
@@ -58,7 +58,9 @@ if (!match) {
       location.replace(items[0].url);
       return;
     }
-    el("status").textContent = items.length ? "Choose the complaint to review." : "No complaints are waiting for you.";
+    if (items.length) el("status").textContent = "Choose the complaint to review.";
+    else if (last_verified_case) el("status").textContent = "Last verified NYC311 case "+last_verified_case+".";
+    else el("status").textContent = "No complaints are waiting for you.";
     for (const item of items) {
       const li = document.createElement("li");
       const link = document.createElement("a");

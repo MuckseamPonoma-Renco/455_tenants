@@ -49,7 +49,17 @@ def test_enrolled_phone_icon_recovers_only_actionable_or_reserved_work(client, h
     with get_session() as s:
         job = s.get(FilingJob, job_id)
         job.state = "submission_unknown"
+        s.commit()
+    pending = client.get(f"/operator/311/{job_id}", headers=headers).json()
+    assert pending["owner_filing"] and not pending["can_file"]
+    with get_session() as s:
+        job = s.get(FilingJob, job_id)
         job.notes = "independent unresolved submission"
+        s.commit()
+    assert client.get(url, headers=phone).json() == {"items": []}
+    with get_session() as s:
+        s.get(FilingJob, job_id).state = "submitted"
+        s.add(ServiceRequestCase(filing_job_id=job_id, service_request_number="311-11111111", source="manual_chat"))
         s.commit()
     assert client.get(url, headers=phone).json() == {"items": []}
 
@@ -84,6 +94,14 @@ def test_safari_claim_click_and_delayed_city_receipt(
     )
     view = client.get(base, headers=auth).json()
     assert view["safari_filing"] and not view["can_file"]
+    assert not view["safari_review_ready"]
+    other_tab = {"attempt": str(uuid4())}
+    assert client.post(api + "review-ready", headers=auth, json=other_tab).status_code == 409
+    for _ in range(2):
+        assert client.post(api + "review-ready", headers=auth, json=tab).status_code == 200
+    assert client.get(base, headers=auth).json()["safari_review_ready"]
+    with get_session() as s:
+        assert s.get(FilingJob, job_id).notes.count("Safari review ready=") == 1
     assert portal_worker.run_portal_filing_once(verify_lookup=False)["job"] is None
     if not city_advanced:
         with monkeypatch.context() as patch:

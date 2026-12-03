@@ -122,11 +122,13 @@ def authorize_submit(
 def check_review(
     job_id: int, tab: PhoneTab, authorization: str | None = Header(default=None)
 ):
-    change(
-        job_id,
-        authorization,
-        lambda s, j: phone_browser.current(s, j, str(tab.attempt), time.time()),
-    )
+    def ready(session, job):
+        attempt = str(tab.attempt)
+        phone_browser.current(session, job, attempt, time.time())
+        if phone_browser.tag(job, "Safari review ready") != attempt:
+            phone_browser.remember(job, "Safari review ready", attempt)
+
+    change(job_id, authorization, ready)
     return JSONResponse({"current": True}, headers=HEADERS)
 
 
