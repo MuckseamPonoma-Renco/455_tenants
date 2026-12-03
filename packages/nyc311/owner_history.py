@@ -34,7 +34,20 @@ def is_history(job):
 def deadline(job):
     # The owner's action window is separate from the date of the incident on the city form.
     created = parse_ts_to_epoch(job.created_at)
-    return created + 86400 if created is not None else None
+    if created is None:
+        return None
+    try:
+        renewal = (
+            json.loads(getattr(job, "payload_json", None) or "{}")
+            .get("owner_history", {})
+            .get("renewed_at")
+        )
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if renewal is not None:
+        renewed = parse_ts_to_epoch(renewal)
+        return renewed + 86400 if renewed is not None and renewed >= created else None
+    return created + 86400
 
 
 def waiting_for_alert(session, now):
@@ -45,7 +58,7 @@ def waiting_for_alert(session, now):
             .where(
                 FilingJob.job_type == KIND,
                 FilingJob.state == READY,
-                FilingJob.created_at > oldest,
+                (FilingJob.created_at > oldest) | (FilingJob.updated_at > oldest),
             )
             .limit(1)
         )
@@ -178,6 +191,10 @@ def _job_refs(records):
 def validate(session, job, now):
     if not is_history(job) or now >= (deadline(job) or 0):
         raise ValueError("The owner's historical filing window has expired.")
+    return _validate_sources(session, job)
+
+
+def _validate_sources(session, job):
     payload = json.loads(job.payload_json)
     group = payload["owner_history"]
     rows = _observations(
@@ -200,7 +217,17 @@ def validate(session, job, now):
     return payload
 
 
-def prepare(session, day, message_ids, job_ids, description, now, *, preview=False):
+def prepare(
+    session,
+    day,
+    message_ids,
+    job_ids,
+    description,
+    now,
+    *,
+    preview=False,
+    renew_expired=False,
+):
     """The operator names every source. Normal capture never calls this entry point."""
     if not preview and not try_filing_lock(session):
         raise ValueError("The filing queue is busy.")
@@ -224,7 +251,45 @@ def prepare(session, day, message_ids, job_ids, description, now, *, preview=Fal
             raise ValueError(
                 "This group already has a different filing. Reconcile it first."
             )
+        if renew_expired:
+            end = deadline(prior)
+            if end is None:
+                raise ValueError("The original handoff window cannot be verified.")
+            if now >= end:
+                if (
+                    prior.state != READY
+                    or prior.claimed_at
+                    or prior.completed_at
+                    or prior.attempts != 0
+                    or any(
+                        marker in (prior.notes or "")
+                        for marker in (
+                            "owner filing started=",
+                            "final submit armed",
+                            "Safari tab=",
+                            "city receipt=",
+                        )
+                    )
+                ):
+                    raise ValueError(
+                        "A possible submission must be reconciled before any renewal."
+                    )
+                _validate_sources(session, prior)
+                if not preview:
+                    stamp = datetime.fromtimestamp(now, timezone.utc).isoformat()
+                    old_digest = _payload_sha256(prior)
+                    saved["owner_history"]["renewed_at"] = stamp
+                    prior.payload_json = json.dumps(
+                        saved, ensure_ascii=False, sort_keys=True
+                    )
+                    prior.updated_at = stamp
+                    prior.notes = (
+                        (prior.notes or "")
+                        + f" | Owner explicitly renewed untouched handoff at {stamp}, previous expiry {end}, prior payload {old_digest}"
+                    )
         return prior
+    if renew_expired:
+        raise ValueError("An existing matching owner handoff is required for renewal.")
     rows = _observations(session, day, message_ids)
     originals = _original_jobs(session, job_ids, rows)
     last = rows[-1]

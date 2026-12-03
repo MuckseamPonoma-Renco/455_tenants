@@ -46,6 +46,11 @@ def main():
         action="store_true",
         help="Reserve this source group for owner review and alert the paired phone",
     )
+    parser.add_argument(
+        "--renew-expired",
+        action="store_true",
+        help="Reauthorize the same expired, never-claimed handoff after a fresh owner request",
+    )
     args = parser.parse_args()
     description = args.description_file.read_text().strip()
     with get_session() as session:
@@ -57,6 +62,7 @@ def main():
             description,
             time.time(),
             preview=not args.prepare_and_notify,
+            renew_expired=args.renew_expired,
         )
         payload = json.loads(job.payload_json)
         result = {

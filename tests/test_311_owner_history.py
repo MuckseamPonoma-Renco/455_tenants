@@ -189,6 +189,76 @@ def parse_observed(job):
     return json.loads(job.payload_json)["incident"]
 
 
+def test_owner_renewal_reuses_only_untouched_group_and_rotates_its_link(
+    client, historical
+):
+    now = time.time()
+    with db.get_session() as s:
+        job = owner_history.prepare(s, *historical, now - 90000)
+        s.commit()
+        jid, original_date = job.job_id, job.created_at
+        old_token = handoff.token(job)
+        original = json.loads(job.payload_json)
+        with pytest.raises(ValueError, match="expired"):
+            owner_history.validate(s, job, now)
+        assert not owner_history.waiting_for_alert(s, now)
+        assert (
+            owner_history.prepare(
+                s, *historical, now, preview=True, renew_expired=True
+            ).job_id
+            == jid
+        )
+        assert handoff.token(job) == old_token
+        assert not handoff.view(s, job, now)["can_open"]
+        renewed = owner_history.prepare(s, *historical, now, renew_expired=True)
+        s.commit()
+        payload = owner_history.validate(s, renewed, now)
+        assert renewed.job_id == jid and renewed.created_at == original_date
+        assert renewed.state == owner_history.READY and not renewed.attempts
+        assert owner_history.deadline(renewed) == int(now) + 86400
+        assert owner_history.waiting_for_alert(s, now)
+        new_token = handoff.token(renewed)
+        assert new_token != old_token
+        assert "renewed_at" in payload["owner_history"]
+        del payload["owner_history"]["renewed_at"]
+        assert payload == original
+        assert (
+            handoff.token(
+                owner_history.prepare(s, *historical, now + 60, renew_expired=True)
+            )
+            == new_token
+        )
+        assert s.query(db.FilingJob).count() == 2
+    url = f"/operator/311/{jid}"
+    assert (
+        client.get(url, headers={"Authorization": "Bearer " + old_token}).status_code
+        == 403
+    )
+    assert client.get(url, headers={"Authorization": "Bearer " + new_token}).json()[
+        "can_open"
+    ]
+
+
+def test_explicit_renewal_stops_for_changed_sources_or_possible_filing(
+    client, historical
+):
+    now = time.time()
+    with db.get_session() as s:
+        job = owner_history.prepare(s, *historical, now - 90000)
+        s.commit()
+        original = job.payload_json
+        job.notes += " | final submit armed"
+        s.flush()
+        with pytest.raises(ValueError, match="reconciled"):
+            owner_history.prepare(s, *historical, now, renew_expired=True)
+        s.rollback()
+        s.get(db.RawMessage, "last").text += " changed"
+        s.flush()
+        with pytest.raises(ValueError):
+            owner_history.prepare(s, *historical, now, renew_expired=True)
+        assert job.payload_json == original
+
+
 def test_history_requires_same_day_no_previous_submission_and_matching_source(
     client, historical
 ):
