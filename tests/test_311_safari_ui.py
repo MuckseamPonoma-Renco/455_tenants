@@ -24,6 +24,58 @@ SUMMARY = "/sr-summary/?id=20dd55da-2222-4444-8888-123456789012"
 NUMBER = "311-12345678"
 
 
+def test_city_router_opens_what_after_the_filing_tab_is_ready(client, monkeypatch):
+    monkeypatch.setenv("PUBLIC_BASE_URL", TENANT)
+    bundle = client.get("/phone-311/311-review.user.js").text
+    # Model a tab already reserved by the phone. No city or worker network requests
+    # are allowed. The assertion observes the first real form choice in what().
+    init = """const GM = {
+      getTab: async () => ({tenant311Review: "fixture-tab"}),
+      getValue: async () => ({job: 1, form: {expires: Date.now() / 1000 + 300}}),
+      listValues: async () => {window.helperStarted = true; return [];},
+    };""" + bundle
+    entry = CITY + "/servicerequest-create/"
+
+    def serve_entry(route):
+        if route.request.url == entry:
+            route.fulfill(
+                content_type="text/html", body="<a href='/SignOut'>Sign out</a><main></main>"
+            )
+        else:
+            route.abort()
+
+    with sync_playwright() as pw:
+        executable = Path(
+            os.environ.get("TENANT_TEST_WEBKIT_EXECUTABLE", pw.webkit.executable_path)
+        )
+        if not executable.is_file():
+            pytest.skip("WebKit browser is unavailable")
+        browser = pw.webkit.launch(executable_path=str(executable))
+        try:
+            page = browser.new_page(viewport={"width": 390, "height": 844})
+            page.route("**/*", serve_entry)
+            page.add_init_script(init)
+            page.goto(entry)
+            page.wait_for_function("window.helperStarted")
+            # The city changes the route in the same document after DOMContentLoaded.
+            page.evaluate("""() => {
+              history.replaceState(null, "", "/servicerequest-create/What");
+              document.querySelector("main").innerHTML = `
+                <h1>Elevator or Escalator Not Working or Defective</h1>
+                <button role="combobox" aria-owns="listbox-n311_additionaldetailsid">Details</button>
+                <div id="listbox-n311_additionaldetailsid">
+                  <button role="option">Bldg w/ Multiple Devices</button>
+                </div>`;
+              const option = document.querySelector("[role=option]");
+              option.onclick = () => option.setAttribute("aria-selected", "true");
+            }""")
+            expect(page.get_by_role("option")).to_have_attribute(
+                "aria-selected", "true", timeout=4000
+            )
+        finally:
+            browser.close()
+
+
 def notification_destination(page, worker, payload):
     # Exercise the delivered worker script. The OS display/window boundary is
     # intercepted, while its first-party receipt and tap POSTs use the actual API.

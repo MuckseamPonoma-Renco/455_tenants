@@ -235,6 +235,15 @@ async function city() {
     await sendReceipt(state.receipt);
     return;
   }
+  const formSteps = ["what", "where", "who", "review"];
+  if (step() === "/servicerequest-create") {
+    // NYC311 loads the form document before its router selects the active step.
+    await waitFor(
+      () => formSteps.some((name) => step() === creation(name)) || step() === "/sr-summary",
+      "the city complaint step",
+      30000,
+    );
+  }
   if (step() === "/sr-summary" && state.reviewed) {
     const result = await waitFor(
       () => cityReceipt(state.previous),
@@ -264,7 +273,7 @@ async function city() {
     await press(action, "the city elevator report link");
     await waitFor(() => step() === creation("what"), "the city What page", 20000);
   }
-  for (const name of ["what", "where", "who", "review"]) {
+  for (const name of formSteps) {
     if (step() !== creation(name)) continue;
     if (state.reviewed && name !== "review")
       throw Error(

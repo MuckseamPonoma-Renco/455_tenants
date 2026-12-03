@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name        Tenant 311 Review
 // @namespace   TENANT_ORIGIN/phone-311/
-// @version     1.0.1
+// @version     1.0.2
 // @description Prepare a requested elevator complaint in this Safari tab and return its city receipt.
 // @match       TENANT_ORIGIN/phone-311/start*
 // @match       https://portal.311.nyc.gov/
