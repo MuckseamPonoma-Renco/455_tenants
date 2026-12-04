@@ -115,7 +115,7 @@ def deterministic_live_observation(text: str) -> dict | None:
     inferred car identities are admitted. Archive paths keep model provenance.
     """
     from packages.incident.passenger_stop import passenger_stop_observation
-    from packages.incident.rules import CURRENT_NAMED_OUTAGE
+    from packages.incident.rules import CURRENT_NAMED_ABSENCE, CURRENT_NAMED_OUTAGE
     match = re.fullmatch(
         r"\s*(?:the\s+|our\s+)?(?:(north|south)\s+(?:elevator|lift)|"
         r"(both)\s+(?:elevators|lifts)|(?:elevator|lift))\s+"
@@ -123,7 +123,7 @@ def deterministic_live_observation(text: str) -> dict | None:
         r"(out|down|not\s+working|not\s+in\s+service|working|working\s+again|back\s+in\s+service)[.!\s]*",
         text,re.I)
     ride=_direct_ride(text)
-    negative = CURRENT_NAMED_OUTAGE.fullmatch(text)
+    negative = CURRENT_NAMED_OUTAGE.fullmatch(text) or CURRENT_NAMED_ABSENCE.fullmatch(text)
     observation = passenger_stop_observation(text)
     if observation is None:
         if ride or negative:
@@ -312,6 +312,7 @@ def errors(observation: object, text: str) -> list[str]:
             problems.append("negated_entrapment_as_event")
     if observation["category"] == "elevator" and observation["include"]:
         from packages.incident.rules import (
+            CURRENT_NAMED_ABSENCE,
             declarative_elevator_text,
             FAILED_ELEVATOR_RESTORATION,
         )
@@ -347,6 +348,9 @@ def errors(observation: object, text: str) -> list[str]:
         asserted = asserted.translate(str.maketrans({"“": "", "”": "", '"': ""}))
         asset = observation["asset"]
         state = observation["state"]
+        if state == "outage" and CURRENT_NAMED_ABSENCE.fullmatch(observation.get("source_quote", "")):
+            if not any(CURRENT_NAMED_ABSENCE.fullmatch(part) for part in re.split(r"(?<=[.!?])\s+|\n+", text)):
+                problems.append("named_absence_is_only_a_fragment")
         if asset in {"elevator_north", "elevator_south"} and not re.search(
             r"\b(?:"
             + asset.split("_")[1]
@@ -819,9 +823,15 @@ def label(observation: dict) -> str:
 
 
 def filing_condition(observation: dict | None) -> bool:
-    from packages.incident.rules import UNAVAILABLE_OPERATION
+    from packages.incident.rules import (
+        CURRENT_NAMED_ABSENCE,
+        MANUAL_DOOR_AT_ARRIVAL,
+        UNAVAILABLE_OPERATION,
+        UNSERVED_FLOOR,
+        declarative_elevator_text,
+    )
 
-    return bool(
+    if not (
         observation
         and observation["include"]
         and observation["category"] == "elevator"
@@ -830,14 +840,30 @@ def filing_condition(observation: dict | None) -> bool:
         and observation["certainty"] == "stated"
         and not observation["needs_review"]
         and condition_kind(observation) != "entrapment"
-        and (
-            observation.get("context_evidence")
-            or UNAVAILABLE_OPERATION.search(observation.get("source_quote", ""))
-            or re.search(
-                r"\b(?:out|down|dead|broken|unavailable|not\s+work\w*|cannot|can['’]?t|doesn['’]?t|won['’]?t|fail\w*|stuck|stop\w*|skip\w*|clunk\w*|bounc\w*|delay\w*|only\s+one|one\s+(?:elevator|lift)|no\s+(?:elevators?|lifts?))\b",
-                observation.get("source_quote", ""),
-                re.I,
+    ):
+        return False
+    if observation.get("context_evidence"):
+        return True
+    quote = observation.get("source_quote", "")
+    asserted = declarative_elevator_text(quote)
+    if not asserted or asserted.rstrip().endswith("?"):
+        return False
+    absence = CURRENT_NAMED_ABSENCE.fullmatch(asserted)
+    if absence and observation["state"] == "outage":
+        return observation.get("asset") == "elevator_" + absence[1].lower()
+    return bool(
+        UNAVAILABLE_OPERATION.search(asserted)
+        or (
+            observation["state"] == "malfunction"
+            and (
+                UNSERVED_FLOOR.search(asserted)
+                or MANUAL_DOOR_AT_ARRIVAL.search(asserted)
             )
+        )
+        or re.search(
+            r"\b(?:out|down|dead|broken|unavailable|not\s+work\w*|cannot|can['’]?t|doesn['’]?t|won['’]?t|fail\w*|stuck|stop\w*|skip\w*|clunk\w*|bounc\w*|delay\w*|only\s+one|one\s+(?:elevator|lift)|no\s+(?:elevators?|lifts?))\b",
+            asserted,
+            re.I,
         )
     )
 

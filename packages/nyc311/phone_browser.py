@@ -36,6 +36,77 @@ def in_this_tab(job, attempt):
     return bool(handoff.owner_started(job) and tag(job, "Safari tab") == attempt)
 
 
+def resume_revision(job, now):
+    owner = tag(job, "Safari tab")
+    if (
+        job.state != "submitting"
+        or not owner
+        or not handoff.owner_started(job)
+        or job.completed_at
+        or now >= (handoff.deadline(job) or 0)
+        or tag(job, "Safari transferable tab") != owner
+        or any(
+            tag(job, key)
+            for key in (
+                "Safari entering review",
+                "Safari review ready",
+                "Safari final submit armed",
+                "Safari city receipt",
+            )
+        )
+    ):
+        return None
+    return push_device.digest(owner)
+
+
+def authorize_pre_review_move(session, job, attempt, revision, now):
+    """A paired tap creates a short-lived intent. The original tab still owns the draft."""
+    if in_this_tab(job, attempt):
+        return
+    if not revision or resume_revision(job, now) != revision:
+        raise ValueError(
+            "The complaint has moved or reached Review. Reopen 311 Alerts for its status."
+        )
+    current(session, job, tag(job, "Safari tab"), now)
+    with push_device.edit("safari-taps") as entries:
+        entries[f"{job.job_id}:resume"] = {
+            "key": push_device.digest(handoff.token(job) + attempt),
+            "revision": revision,
+            "expires": min(handoff.deadline(job), now + 300),
+        }
+
+
+def take_pre_review_tab(session, job, attempt, now):
+    """Fence the old tab only once the new helper actually starts."""
+    if in_this_tab(job, attempt):
+        return True
+    revision = resume_revision(job, now)
+    if not revision:
+        raise ValueError(
+            "The complaint can no longer move. Check its original NYC311 tab."
+        )
+    entries = push_device.read(push_device.directory() / "safari-taps.json")
+    intent = entries.get(f"{job.job_id}:resume", {})
+    if (
+        intent.get("expires", 0) <= now
+        or intent.get("revision") != revision
+        or intent.get("key") != push_device.digest(handoff.token(job) + attempt)
+    ):
+        return False
+    if not try_filing_lock(session):
+        raise ValueError("The filing queue is busy. Try again.")
+    current(session, job, tag(job, "Safari tab"), now)
+    remember(job, "Safari tab", attempt)
+    remember(job, "Safari transferable tab", attempt)
+    return True
+
+
+def entering_review(session, job, attempt, now):
+    current(session, job, attempt, now)
+    if tag(job, "Safari entering review") != attempt:
+        remember(job, "Safari entering review", attempt)
+
+
 def register_tap(session, job, nonce, now):
     """A tap may launch Safari; fetching or previewing a link never reserves a complaint."""
     handoff.actionable(session, job, now)
@@ -69,7 +140,7 @@ def current(session, job, attempt, now):
         )
 
 
-def begin(session, job, attempt, now):
+def begin(session, job, attempt, now, *, resumable=False):
     if not try_filing_lock(session):
         raise ValueError("The filing queue is busy. Try again.")
     if not in_this_tab(job, attempt):
@@ -79,10 +150,13 @@ def begin(session, job, attempt, now):
             )
         handoff.reserve_for_phone(session, job, now)
         remember(job, "Safari tab", attempt)
+        if resumable:
+            remember(job, "Safari transferable tab", attempt)
     current(session, job, attempt, now)
-    if tag(job, "Safari final submit armed"):
+    if any(tag(job, key) for key in ("Safari entering review", "Safari review ready",
+                                     "Safari final submit armed", "Safari city receipt")):
         raise ValueError(
-            "Submission already started. Check your original NYC311 tab for a receipt."
+            "This complaint reached Review. Check its original NYC311 tab for a receipt."
         )
     payload = json.loads(job.payload_json)
     building = payload["building"]

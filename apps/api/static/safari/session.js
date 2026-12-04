@@ -296,6 +296,7 @@ async function city() {
     }
     if (name === "who") {
       await who();
+      await api("/safari/before-review", { attempt: state.attempt });
       await next("who", "review");
     }
     if (name === "review") await onReview();
@@ -306,8 +307,10 @@ async function city() {
     );
 }
 async function bridge() {
+  document.getElementById("helper-setup").hidden = true;
+  const move = /^#move\.([1-9]\d*)\.([0-9a-f]{64})\.([0-9a-f-]{36})$/.exec(location.hash);
   const wake = /^#go\.([1-9]\d*)\.([0-9a-f]{64})\.([0-9a-f-]{36})$/.exec(location.hash);
-  const token = wake || /^#([1-9]\d*)\.([0-9a-f]{64})$/.exec(location.hash);
+  const token = move || wake || /^#([1-9]\d*)\.([0-9a-f]{64})$/.exec(location.hash);
   const check = /^#(check|checkgo)\.((?:a\.)?\d{10}\.[0-9a-f]{64})$/.exec(location.hash);
   if (check) {
     if (state?.job) throw Error("Finish the complaint in this Safari tab before testing setup.");
@@ -343,8 +346,10 @@ async function bridge() {
     document.getElementById("helper-setup").open = false;
     return;
   }
-  if (token && (!state || state.job !== token[1] || state.proof !== token[2])) {
-    if (state && state.form?.expires * 1000 > Date.now())
+  if (token && (!state || state.job !== token[1] || state.proof !== token[2] || (move && state.attempt !== move[3]))) {
+    const sameUnreviewed = move && state?.job === token[1] && state.proof === token[2] &&
+      !state.reviewed && !state.requested && !state.receipt;
+    if (state && (state.receipt || state.form?.expires * 1000 > Date.now()) && !sameUnreviewed)
       throw Error(
         "This Safari tab already owns a complaint. Finish it or open the next alert in a new tab.",
       );
@@ -353,8 +358,9 @@ async function bridge() {
     state = {
       job: token[1],
       proof: token[2],
-      attempt: crypto.randomUUID(),
+      attempt: move ? move[3] : crypto.randomUUID(),
       tap: wake?.[3],
+      resume: Boolean(move),
       reviewed: false,
       requested: false,
     };
@@ -373,18 +379,20 @@ async function bridge() {
     await forget();
     return;
   }
-  if (info.safari_filing && (!state.form || state.reviewed || state.requested || info.phone_receipt_pending)) {
+  if (info.safari_filing && ((!state.form && !state.resume) || state.reviewed || state.requested || info.phone_receipt_pending)) {
     document.getElementById("helper-setup").open = false;
     if (info.phone_receipt_pending)
       message("The city issued a receipt. Return to 311 Alerts for its verified number.");
     else if (state.form)
       message("Use Safari’s Back button to return to the city review or confirmation in this tab.");
+    else if (info.safari_resume_revision)
+      message("Open your 311 Alerts icon and tap Resume prefilled form. The paired app can bring this draft into Safari.");
     else
       message("In Safari’s tab overview, choose your original NYC311 tab. The prepared form and its receipt belong to that tab.");
     if (!state.form) await forget();
     return;
   }
-  if (!info.can_open && !state.form)
+  if (!info.can_open && !state.form && !(state.resume && info.safari_filing && !info.safari_review_ready))
     throw Error("This complaint is no longer waiting for a new phone review.");
   document.getElementById("helper-setup").open = false;
   message(
@@ -397,7 +405,8 @@ async function bridge() {
   if (state.form) start.textContent = "Continue preparing this complaint";
   start.hidden = false;
   async function prepare(fromTap) {
-    const body = { attempt: state.attempt, ...(fromTap ? { tap: state.tap } : {}) };
+    const body = { attempt: state.attempt, resumable: true, ...(state.resume ? { resume: true } : {}),
+      ...(fromTap && state.tap ? { tap: state.tap } : {}) };
     for (let i = 0; ; i++) {
       try {
         state.form = await api("/safari/start", body);
@@ -420,7 +429,7 @@ async function bridge() {
       start.disabled = false;
     }
   });
-  if (state.tap && !state.form) {
+  if ((state.tap || state.resume) && !state.form) {
     await waitFor(() => !document.hidden, "the foreground Safari tab");
     start.disabled = true;
     try {
@@ -439,7 +448,7 @@ try {
   });
   if (location.origin === TENANT) {
     window.addEventListener("hashchange", () => {
-      if (/^#(?:go\.|check(?:go)?\.|[1-9]\d*\.)/.test(location.hash)) location.reload();
+      if (/^#(?:go\.|move\.|check(?:go)?\.|[1-9]\d*\.)/.test(location.hash)) location.reload();
     });
     await bridge();
   } else await city();

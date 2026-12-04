@@ -15,6 +15,7 @@ from sqlalchemy import select
 from packages.db import FilingJob, ServiceRequestCase
 from packages.nyc311 import owner_history
 from packages.nyc311.planner import (
+    OWNER_REVIEW_READY,
     _filing_payload_is_current,
     _payload_sha256,
     assisted_preview_payload,
@@ -83,12 +84,12 @@ def actionable(session, job, now):
         return owner_history.validate(session, job, now)
     end = deadline(job)
     if (
-        job.state != "awaiting_human_verification"
+        job.state not in ("awaiting_human_verification", OWNER_REVIEW_READY)
         or job.completed_at
         or not end
         or now >= end
         or "final submit armed" in (job.notes or "")
-        or "no final submission click occurred" not in (job.notes or "")
+        or (job.state == "awaiting_human_verification" and "no final submission click occurred" not in (job.notes or ""))
     ):
         raise ValueError("This filing is no longer waiting for verification")
     return assisted_preview_payload(session, job.job_id)
@@ -126,13 +127,15 @@ def view(session, job, now):
         )
         return base
     if owner_started(job) and job.state in ("submitting", "submission_unknown"):
-        from packages.nyc311.phone_browser import tag
+        from packages.nyc311.phone_browser import resume_revision, tag
 
         payload = json.loads(job.payload_json)
         safari_tab = tag(job, "Safari tab")
+        revision = resume_revision(job, now)
         base.update(
             owner_filing=True,
             safari_filing=bool(safari_tab),
+            safari_resume_revision=revision if revision and source_still_supports(session, job, now) else None,
             safari_review_ready=bool(safari_tab and tag(job, "Safari review ready") == safari_tab),
             phone_receipt_pending=bool(tag(job, "Safari city receipt")),
             can_file=job.state == "submitting"
@@ -172,6 +175,7 @@ def phone_work(session, now):
             FilingJob.state.in_(
                 (
                     "awaiting_human_verification",
+                    OWNER_REVIEW_READY,
                     owner_history.READY,
                     "submitting",
                     "submission_unknown",
@@ -184,6 +188,7 @@ def phone_work(session, now):
     for job in jobs:
         if job.state not in (
             "awaiting_human_verification",
+            OWNER_REVIEW_READY,
             owner_history.READY,
         ) and not owner_started(job):
             continue
@@ -199,7 +204,7 @@ def phone_work(session, now):
                     "observed": info["observed"],
                 }
             )
-    return work
+    return sorted(work, key=lambda item: parse_ts_to_epoch(item["observed"]) or 0, reverse=True)
 
 
 def last_verified_safari_case(session):

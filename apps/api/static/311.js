@@ -7,6 +7,7 @@ window.addEventListener("hashchange", () => {
 });
 let timer;
 let busy = false;
+let resumeRevision = null;
 const format = value => new Date(value).toLocaleString("en-US", {
   dateStyle:"medium",timeStyle:"short",timeZone:"America/New_York"
 }) + " New York time";
@@ -28,6 +29,7 @@ async function refresh() {
   const v=await request();
   const messages={
     owner_history_ready:"Check the filled details, then open NYC311 to verify and submit. The case number returns automatically.",
+    owner_review_ready:"Your elevator report is ready. Open its filled NYC311 form to verify and submit.",
     awaiting_human_verification:"Open the filled form to complete NYC311’s verification and submit. The case number returns automatically.",
     claimed:"The worker is preparing or checking the city Review page.",
     submitting:"Submission is in progress. Wait for the receipt.",
@@ -59,11 +61,16 @@ async function refresh() {
   const safariUrl="/phone-311/start#"+match[1]+"."+match[2];
   if(v.can_open) el("safari-review").href=safariUrl;
   const activeSafari=v.safari_filing && v.state==="submitting" && !v.phone_receipt_pending && windowOpen;
+  resumeRevision=activeSafari && localStorage.getItem("311-alert-device") ? v.safari_resume_revision : null;
   el("safari-active").hidden=!activeSafari;
-  if(activeSafari) el("safari-return").href=safariUrl;
+  if(activeSafari) {
+    el("safari-return").href=safariUrl;
+    el("safari-return").textContent=resumeRevision ? "Resume prefilled form" : "Open Safari to continue";
+    if(resumeRevision) el("status").textContent="Your draft can continue in Safari. Resume it here to fill the city form for this same complaint.";
+  }
   el("manual").hidden=!v.owner_filing || v.safari_filing || v.phone_receipt_pending;
   el("routes").hidden=!v.can_file;
-  if (v.phone_receipt_pending || ["claimed","submitting","submission_unknown","owner_history_ready","awaiting_human_verification"].includes(v.state))
+  if (v.phone_receipt_pending || ["claimed","submitting","submission_unknown","owner_history_ready","owner_review_ready","awaiting_human_verification"].includes(v.state))
     timer=setTimeout(()=>run(refresh),15000);
 }
 async function run(fn) {
@@ -106,6 +113,15 @@ async function enableSafariTap() {
   });
 }
 if (match) {
+  el("safari-return").addEventListener("click",e=>{
+    const device=localStorage.getItem("311-alert-device");
+    if(!e.isTrusted || !resumeRevision || !device) return;
+    const attempt=crypto.randomUUID();
+    e.currentTarget.href="/phone-311/start#move."+match[1]+"."+match[2]+"."+attempt;
+    fetch("/operator/311/"+match[1]+"/safari/resume", {method:"POST",cache:"no-store",credentials:"omit",keepalive:true,
+      headers:{Authorization:"Bearer "+match[2],"X-311-Device":device,"Content-Type":"application/json"},
+      body:JSON.stringify({attempt,revision:resumeRevision})}).catch(()=>{});
+  });
   run(refresh);enableSafariTap().catch(()=>{});
   document.addEventListener("visibilitychange",()=>{
     if(!document.hidden) {

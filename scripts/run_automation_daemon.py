@@ -123,7 +123,7 @@ def _refresh_filing_snapshot():
     _run_step("Verify a city receipt from the owner's Safari tab", reconcile_waiting)
     with get_session() as session:
         counts = filing_health.snapshot(session)
-        owner_waiting = counts.get("needs_human") or owner_history.waiting_for_alert(session, time.time())
+        owner_waiting = counts.get("needs_human") or counts.get("ready_for_owner") or owner_history.waiting_for_alert(session, time.time())
     if owner_waiting:
         from packages.nyc311.handoff_alerts import dispatch
         notice = _run_step("311 verification alert", dispatch)

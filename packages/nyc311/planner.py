@@ -20,10 +20,11 @@ from packages.nyc311.filing_identity import FilingIdentity, filing_identity
 
 
 ACTIONABLE_ELEVATOR_EVENTS = {"outage", "still_out", "new_issue"}
+OWNER_REVIEW_READY = "owner_review_ready"
 SUBMISSION_UNCERTAIN_JOB_STATES = frozenset({"submitting", "submission_unknown"})
-EQUIVALENT_JOB_STATES = frozenset({"awaiting_approval", "approved", "pending", "claimed", "submitted", "awaiting_human_verification", "blocked_portal"}) | SUBMISSION_UNCERTAIN_JOB_STATES
-CLAIM_BLOCKING_EQUIVALENT_JOB_STATES = frozenset({"claimed", "submitted", "awaiting_human_verification", "blocked_portal"}) | SUBMISSION_UNCERTAIN_JOB_STATES
-PRE_SUBMISSION_JOB_STATES = frozenset({"awaiting_approval", "approved", "pending", "claimed", "failed", "awaiting_human_verification"})
+EQUIVALENT_JOB_STATES = frozenset({"awaiting_approval", "approved", "pending", "claimed", "submitted", "awaiting_human_verification", OWNER_REVIEW_READY, "blocked_portal"}) | SUBMISSION_UNCERTAIN_JOB_STATES
+CLAIM_BLOCKING_EQUIVALENT_JOB_STATES = frozenset({"claimed", "submitted", "awaiting_human_verification", OWNER_REVIEW_READY, "blocked_portal"}) | SUBMISSION_UNCERTAIN_JOB_STATES
+PRE_SUBMISSION_JOB_STATES = frozenset({"awaiting_approval", "approved", "pending", "claimed", "failed", "awaiting_human_verification", OWNER_REVIEW_READY})
 REFRESHABLE_JOB_STATES = frozenset({"awaiting_approval", "approved", "pending", "failed"})
 FILING_APPROVAL_PHRASE = "APPROVED \u2014 GO LIVE"
 APPROVAL_HASH_PREFIX = "approval_payload_sha256="
@@ -375,7 +376,7 @@ def assisted_preview_payload(session, job_id: int) -> dict:
     """Only a currently eligible, source-bound, known pre-submit job may be rehearsed."""
     job = session.get(FilingJob, job_id)
     eligible_state = job and (
-        (job.state == "pending" and job.attempts == 0)
+        (job.state in {"pending", OWNER_REVIEW_READY} and job.attempts == 0)
         or (job.state == "blocked_portal" and job.last_error and "final submit armed" not in (job.notes or ""))
         or (job.state == "awaiting_human_verification" and
             "no final submission click occurred" in (job.notes or "") and "final submit armed" not in (job.notes or ""))
@@ -678,11 +679,12 @@ def ensure_filing_job_for_incident(session, inc: Incident, *, trigger_message_id
         session.add(job)
         return job
 
+    destination = OWNER_REVIEW_READY if _env_bool("NYC311_PHONE_REVIEW_FIRST", False) else "pending"
     job = FilingJob(
         dedupe_key=dedupe_key,
         incident_id=inc.incident_id,
         job_type="nyc311_file",
-        state="pending",
+        state=destination,
         priority=max(1, 100 - int(inc.severity or 0) * 10),
         filing_channel="portal_playwright",
         complaint_type=draft.complaint_type,
@@ -694,6 +696,8 @@ def ensure_filing_job_for_incident(session, inc: Incident, *, trigger_message_id
         updated_at=created_at,
     )
     session.add(job)
+    if destination == OWNER_REVIEW_READY:
+        session.info["notify_owner_after_commit"] = True
     return job
 
 

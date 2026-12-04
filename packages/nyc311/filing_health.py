@@ -8,6 +8,7 @@ from sqlalchemy import and_, func, select
 from packages.automation_status import read_automation_status, write_automation_status
 from packages.db import FilingJob, ServiceRequestCase
 from packages.nyc311 import form_contract, reconciliation_review
+from packages.nyc311.planner import OWNER_REVIEW_READY
 
 
 def _path():
@@ -29,6 +30,7 @@ def snapshot(session):
         count(and_(state == "failed", FilingJob.attempts >= cap)).label("exhausted"),
         count(state == "blocked_portal").label("blocked_adapter"),
         count(state == "awaiting_human_verification").label("needs_human"),
+        count(state == OWNER_REVIEW_READY).label("ready_for_owner"),
         count(and_(state == "skipped",
                    FilingJob.last_error == "NYC311 requires human CAPTCHA verification before submission",
                    FilingJob.updated_at >= (now-timedelta(days=7)).isoformat())).label("verification_skipped_last_7d"),
@@ -40,7 +42,7 @@ def snapshot(session):
         FilingJob, FilingJob.job_id == ServiceRequestCase.filing_job_id
     ).where(FilingJob.filing_channel.in_(("portal_playwright", "portal_playwright_pilot")), FilingJob.state == "submitted"))
     # Only bounded category counts and a timestamp reach the public endpoint.
-    if not counts["needs_human"]:
+    if not counts["needs_human"] and not counts["ready_for_owner"]:
         counts["verification_alert"] = {"state":"idle"}
     return write_automation_status(_path(), **counts)
 
@@ -61,6 +63,11 @@ def public_status():
         state = "unverified"
     elif data.get("failed") or data.get("blocked_adapter") or data.get("overdue") or data.get("needs_human"):
         state = "filing_needs_attention"
+    elif data.get("ready_for_owner") and (
+        (data.get("verification_alert") or {}).get("state") in {"not_configured", "error"}
+        or (data.get("verification_alert") or {}).get("delivery_errors")
+    ):
+        state = "phone_alert_failed"
     elif adapter["state"] != "entry_verified":
         state = "adapter_" + str(adapter["state"])
     elif unresolved:
@@ -70,5 +77,5 @@ def public_status():
     return {"state": state, "has_error": state not in {"observed", "reviewed_unconfirmed"}, "adapter": adapter,
             "reviewed_unconfirmed": reviewed if valid_counts else None, "unreviewed_reconciliation": unresolved,
             **{k: data.get(k) for k in ("pending", "failed", "exhausted", "blocked_adapter", "overdue",
-               "needs_human", "awaiting_reconciliation", "submitting_in_progress", "last_receipt_at", "updated_at",
+               "needs_human", "ready_for_owner", "awaiting_reconciliation", "submitting_in_progress", "last_receipt_at", "updated_at",
                "verification_skipped_last_7d", "verification_alert")}}

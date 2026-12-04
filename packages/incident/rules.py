@@ -52,11 +52,24 @@ CONTEXTUAL_CONFIRMED_OUTAGE = re.compile(
     r"|\bstill\s+(?:not\s+working|out|down)\b", re.I)
 PARTIAL_SERVICE = re.compile(
     r"\b(?:one|1)\s+(?:(?:elevator|lift)\s+)?(?:(?:is|was|currently)\s+)?(?:working|running|operational)\b", re.I)
+UNSERVED_FLOOR = re.compile(
+    r"\b(?:not|never|isn['’]?t|doesn['’]?t|won['’]?t|cannot|can['’]?t)\s+"
+    r"(?:go(?:ing)?\s+(?:(?:up|down)\s+)?to|reach(?:ing)?|stop(?:ping)?\s+(?:at|on))\s+"
+    r"(?:the\s+)?(?:basement|lobby|floor\s+\d+|\d+(?:st|nd|rd|th)?\s+floor)"
+    r"(?=\s*(?:$|[.,;!?]|\b(?:today|now|again)\b))", re.I,
+)
+MANUAL_DOOR_AT_ARRIVAL = re.compile(
+    r"\b(?:when|after|once)\s+(?:you|we|it|the\s+(?:car|elevator|lift))\s+"
+    r"(?:get(?:s)?\s+to|arrive(?:s)?\s+at|reach(?:es)?)\s+(?:the|your|our|my|its)\s+"
+    r"(?:(?:selected|chosen)\s+)?floor\b(?:\s+you\s+(?:chose|selected))?[,\s]+"
+    r"(?:you|we|I|passengers?)\s+(?:have\s+to|need\s+to|must)\s+(?:press|push)\s+"
+    r"(?:the\s+)?(?:door[- ]+)?open\s+button(?=\s*(?:$|[.!;]))", re.I,
+)
 ELEVATOR_FUNCTIONAL_DEFECT = re.compile(
     r"\b(?:not|never|doesn['’]?t|didn['’]?t|won['’]?t|wouldn['’]?t|cannot|can['’]?t)\s+"
     r"(?:be\s+)?(?:go(?:ing)?|stop(?:ping)?|open(?:ing)?|respond(?:ing)?|called)\b"
     r"|\bskip(?:s|ped|ping)?\s+(?:the\s+|our\s+|my\s+)?(?:lobby|basement|floors?)\b"
-    r"|\brandom\s+floors?\b|\b(?:going|gone)\s+berserk\b", re.I)
+    r"|\brandom\s+floors?\b|\b(?:going|gone)\s+berserk\b|" + MANUAL_DOOR_AT_ARRIVAL.pattern, re.I)
 
 
 def declarative_elevator_text(text: str) -> str:
@@ -84,8 +97,13 @@ NEGATED_OPERATION = re.compile(
 UNAVAILABLE_OPERATION = re.compile(
     NEGATED_OPERATION.pattern + rf"(?=\s*(?:{_WHEN}\s*)?(?:$|[.!?,;]|\b(?:but|while)\b))", re.I
 )
+_GREETING = r"\s*(?:(?:good (?:morning|evening|afternoon)|hi(?: all| neighbors)?)[,.!]\s*)?"
+CURRENT_NAMED_ABSENCE = re.compile(
+    _GREETING + r"(?:still\s+)?no\s+(north|south)\s+(?:elevator|lift)"
+    r"(?:\s+(?:right now|at the moment|today))?[.!\s]*", re.I,
+)
 CURRENT_NAMED_OUTAGE = re.compile(
-    r"\s*(?:(?:good (?:morning|evening|afternoon)|hi(?: all| neighbors)?)[,!]\s*)?"
+    _GREETING +
     r"(?:the\s+)?(north|south)(?:\s+(?:elevator|lift))?\s+(?:(?:still|currently)\s+)?"
     rf"(?:isn['’]t|(?:is\s+(?:(?:still|currently)\s+)?)?not)\s+"
     rf"(?:(?:still|currently)\s+)?{_OPERATING}(?:\s+{_WHEN})?[.!\s]*", re.I

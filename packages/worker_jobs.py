@@ -1,5 +1,6 @@
 from sqlalchemy import select
 import json
+import logging
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -9,8 +10,7 @@ from packages.db import FilingJob, Incident, MessageDecision, RawMessage, get_se
 from packages.incident.extractor import classify_and_upsert_incident
 from packages.nyc311.legal_export import export_legal_bundle as export_bundle_impl
 from packages.nyc311.replacement_export import export_elevator_replacement_bundle as export_replacement_bundle_impl
-from packages.nyc311.planner import ensure_filing_jobs
-from packages.nyc311.planner import ensure_filing_job_for_incident
+from packages.nyc311.planner import OWNER_REVIEW_READY, ensure_filing_job_for_incident, ensure_filing_jobs
 from packages.run_lock import try_file_lock
 from packages.nyc311.tracker import sync_all_case_statuses, status_sync_lock
 from packages.public_records.sync import sync_public_records as sync_public_records_impl
@@ -65,6 +65,19 @@ def _allow_filing_job_for_message(raw: RawMessage, *, previously_decided: bool) 
     return not previously_decided and (raw.source or "").casefold() not in ARCHIVE_MESSAGE_SOURCES
 
 
+def _notify_committed_phone_reviews(session):
+    if session.info.pop("notify_owner_after_commit", False):
+        from packages.nyc311 import handoff_alerts
+
+        try:
+            handoff_alerts.dispatch()
+        except Exception as exc:
+            # The filing snapshot retries the same persisted job and deduplicated notice.
+            logging.getLogger(__name__).warning(
+                "Phone review dispatch needs retry (%s)", type(exc).__name__
+            )
+
+
 def process_message(message_id: str, *, sync_sheets: bool = True, allow_filing_job: bool | None = None):
     with get_session() as session:
         raw = session.get(RawMessage, message_id)
@@ -84,6 +97,7 @@ def process_message(message_id: str, *, sync_sheets: bool = True, allow_filing_j
         )
         queued = sum(1 for row in session.new if isinstance(row, FilingJob))
         session.commit()
+        _notify_committed_phone_reviews(session)
 
     append_audit_event("PROCESS_MESSAGE", message_id, {"incident_id": incident_id, "queued_jobs": queued})
     if sync_sheets:
@@ -126,6 +140,7 @@ def process_pending_messages(limit: int = 100, *, latest_first: bool = False, re
                 )
                 queued_count += sum(1 for row in session.new if isinstance(row, FilingJob))
                 session.commit()
+                _notify_committed_phone_reviews(session)
             processed += 1
         except Exception as exc:
             errors += 1
@@ -290,8 +305,9 @@ def retry_failed_model_reviews(*, limit: int = 25, lock_path: Path | None = None
                 for incident in recent_live:
                     ensure_filing_job_for_incident(session,incident)
                 session.flush()
-                result['queued_jobs']=len([row for row in session.scalars(select(FilingJob).where(FilingJob.state=='pending')) if row.job_id not in before])
+                result['queued_jobs']=len([row for row in session.scalars(select(FilingJob).where(FilingJob.state.in_(('pending', OWNER_REVIEW_READY)))) if row.job_id not in before])
             session.commit()
+            _notify_committed_phone_reviews(session)
         if result['recovered']:
             _safe_sync_sheets()
         append_audit_event('RETRY_FAILED_MODEL_REVIEWS', None, result)
