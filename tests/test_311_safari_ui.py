@@ -490,14 +490,31 @@ def test_icon_to_human_city_review_and_verified_case(
                 page.goto(destination)
                 city = page
             else:
-                page.goto(TENANT + "/operator/311")
-                expect(page.locator("#description")).to_have_text(real_view["description"])
-                expect(page.locator("#address")).to_have_text(real_view["address"])
-                link = page.get_by_role("link", name="Open prefilled NYC311 form")
+                # The Home Screen browser can open the bridge without any Safari extension.
+                app = context
+                if engine == "webkit":
+                    app = browser.new_context(service_workers="block")
+                    app.route("**/*", route)
+                    app.add_init_script("localStorage.setItem('311-alert-device'," + json.dumps(device) + ")")
+                card = app.new_page()
+                card.goto(TENANT + "/operator/311")
+                expect(card.locator("#description")).to_have_text(real_view["description"])
+                expect(card.locator("#address")).to_have_text(real_view["address"])
+                link = card.get_by_role("link", name="Open prefilled NYC311 form")
                 expect(link).to_have_attribute("data-tap-ready", "true", timeout=10000)
-                with context.expect_page() as opened:
+                with app.expect_page() as opened:
                     link.click()
                 city = opened.value
+                if app != context:
+                    launch = city.get_by_role("link", name="Open this complaint in Safari")
+                    expect(launch).to_be_visible()
+                    destination = launch.get_attribute("href")
+                    assert destination == city.url.replace("https://", "x-safari-https://", 1)
+                    assert client.get(f"/operator/311/{jid}", headers=auth).json()["can_open"]
+                    # Model the OS dispatch only. The separate Safari tab runs the actual helper.
+                    page.goto(destination.replace("x-safari-https://", "https://", 1))
+                    city = page
+                    app.close()
             expect(
                 city.get_by_text("Complete NYC311’s verification", exact=False)
             ).to_be_visible(timeout=15000)
@@ -565,3 +582,53 @@ def test_icon_to_human_city_review_and_verified_case(
     with get_session() as s:
         assert s.query(ServiceRequestCase).count() == s.query(FilingJob).count() == 1
     assert sheet == [True]
+
+
+def test_iphone_landing_without_extension_can_carry_the_selected_draft_to_safari(client, held):
+    job, auth, notices = held
+    proof = auth["Authorization"].split()[1]
+    attempt = "8f7c2a8d-beac-4db3-a998-9f7bbffe98b1"
+    assert client.post(f"/operator/311/{job}/safari/tap", headers=auth, json={"attempt": attempt}).is_success
+    paths = []
+
+    def serve(route):
+        url = urlsplit(route.request.url)
+        assert url.hostname == "fixture.invalid" and not url.query
+        paths.append((route.request.method, url.path))
+        response = client.get(url.path)
+        route.fulfill(status=response.status_code, body=response.content, headers=dict(response.headers))
+
+    with sync_playwright() as pw:
+        executable = Path(os.environ.get("TENANT_TEST_WEBKIT_EXECUTABLE", pw.webkit.executable_path))
+        if not executable.is_file():
+            pytest.skip("WebKit browser is unavailable")
+        browser = pw.webkit.launch(executable_path=str(executable))
+        try:
+            context = browser.new_context(is_mobile=True, has_touch=True, service_workers="block")
+            context.route("**/*", serve)
+            context.add_init_script("""Object.defineProperty(navigator, 'clipboard', {value: {
+              writeText: async value => {window.copied = value;}
+            }});""")
+            page = context.new_page()
+            entry = TENANT + "/phone-311/start"
+            for fragment in (f"go.{job}.{proof}.{attempt}", f"move.{job}.{proof}.{attempt}", f"{job}.{proof}"):
+                url = entry + "#" + fragment
+                page.goto("about:blank")
+                page.goto(url)
+                link = page.get_by_role("link", name="Open this complaint in Safari")
+                expect(link).to_be_visible()
+                assert link.get_attribute("href") == url.replace("https://", "x-safari-https://", 1)
+                page.get_by_role("button", name="Copy complaint link").click()
+                assert page.evaluate("window.copied") == url
+                page.locator("#helper-setup").evaluate("el => el.hidden = true")
+                expect(link).to_be_hidden()
+            for fragment in ("", "#https://elsewhere.invalid/", f"#move.{job}.{proof}.invalid"):
+                page.goto("about:blank")
+                page.goto(entry + fragment)
+                expect(page.locator("#safari-handoff")).to_be_hidden()
+            assert {method for method, path in paths} == {"GET"}
+            assert all(path.startswith(("/phone-311/", "/operator/311.css")) for _, path in paths)
+            assert client.get(f"/operator/311/{job}", headers=auth).json()["can_open"]
+            assert len(notices) == 1
+        finally:
+            browser.close()
