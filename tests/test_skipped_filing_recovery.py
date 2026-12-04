@@ -28,13 +28,16 @@ def seed():
         return job.job_id
 
 
-def test_new_live_report_reopens_exact_never_attempted_job_with_current_payload(client):
+@pytest.mark.parametrize("phone_first", [False, True])
+def test_new_live_report_reopens_exact_never_attempted_job_with_current_payload(client, monkeypatch, phone_first):
+    monkeypatch.setenv("NYC311_PHONE_REVIEW_FIRST", str(int(phone_first)))
     jid=seed()
     with get_session() as s:
         inc=s.get(Incident,"new-live-outage")
         job=planner.ensure_filing_job_for_incident(s,inc,trigger_message_id="new-report")
         s.commit()
-        assert job.job_id==jid and job.state=="pending" and job.attempts==0
+        assert job.job_id==jid and job.state==("owner_review_ready" if phone_first else "pending") and job.attempts==0
+        assert bool(s.info.get("notify_owner_after_commit")) == phone_first
         assert "Both elevators down." in job.payload_json
         assert "false-positive" in job.notes and "new-report" in job.notes
         assert s.query(FilingJob).count()==1
@@ -71,7 +74,7 @@ def test_new_report_never_reopens_protected_state(client,state):
         assert s.get(FilingJob,jid).state==state
 
 
-@pytest.mark.parametrize("state", ["submitted","submission_unknown","awaiting_human_verification"])
+@pytest.mark.parametrize("state", ["submitted","submission_unknown","awaiting_human_verification","owner_review_ready"])
 def test_equivalent_existing_job_blocks_skip_recovery(client,state):
     jid=seed()
     with get_session() as s:

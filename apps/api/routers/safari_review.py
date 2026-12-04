@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field, UUID4
 
 from apps.api.routers.verification import HEADERS, ROOT, access
 from packages.db import get_session
-from packages.nyc311 import phone_browser
+from packages.nyc311 import phone_browser, push_device
 
 router = APIRouter()
 STATIC = ROOT / "apps/api/static/safari"
@@ -54,6 +54,12 @@ class PhoneTab(BaseModel):
 
 class StartTab(PhoneTab):
     tap: UUID4 | None = None
+    resumable: bool = False
+    resume: bool = False
+
+
+class ResumeTab(PhoneTab):
+    revision: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
 class CitySummary(PhoneTab):
@@ -76,6 +82,8 @@ def change(job_id, authorization, action):
 def begin(job_id: int, tab: StartTab, authorization: str | None = Header(default=None)):
     def start(session, job):
         now = time.time()
+        if tab.resume and not phone_browser.take_pre_review_tab(session, job, str(tab.attempt), now):
+            raise HTTPException(425, "Waiting for your paired phone to move this draft.", headers=HEADERS)
         if (
             tab.tap
             and not phone_browser.in_this_tab(job, str(tab.attempt))
@@ -86,10 +94,45 @@ def begin(job_id: int, tab: StartTab, authorization: str | None = Header(default
                 "The owner’s tap has not reached the Mac or its link has expired.",
                 headers=HEADERS,
             )
-        return phone_browser.begin(session, job, str(tab.attempt), now)
+        return phone_browser.begin(session, job, str(tab.attempt), now, resumable=tab.resumable)
 
     result = change(job_id, authorization, start)
     return JSONResponse(result, headers=HEADERS)
+
+
+@router.post("/operator/311/{job_id}/safari/resume")
+def resume(
+    job_id: int,
+    tab: ResumeTab,
+    authorization: str | None = Header(default=None),
+    x_311_device: str | None = Header(default=None, alias="X-311-Device"),
+):
+    try:
+        push_device.authorize_device(x_311_device or "")
+    except PermissionError:
+        raise HTTPException(
+            403, "Open the paired 311 Alerts app to move this draft.", headers=HEADERS
+        ) from None
+    change(
+        job_id,
+        authorization,
+        lambda s, j: phone_browser.authorize_pre_review_move(
+            s, j, str(tab.attempt), tab.revision, time.time()
+        ),
+    )
+    return JSONResponse({"reserved": True}, headers=HEADERS)
+
+
+@router.post("/operator/311/{job_id}/safari/before-review")
+def before_review(
+    job_id: int, tab: PhoneTab, authorization: str | None = Header(default=None)
+):
+    change(
+        job_id,
+        authorization,
+        lambda s, j: phone_browser.entering_review(s, j, str(tab.attempt), time.time()),
+    )
+    return JSONResponse({"current": True}, headers=HEADERS)
 
 
 @router.post("/operator/311/{job_id}/safari/tap")

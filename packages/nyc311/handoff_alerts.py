@@ -14,7 +14,7 @@ from sqlalchemy import select
 
 from packages.db import FilingJob, get_session
 from packages.nyc311 import handoff, owner_history, push_device, push_notices
-from packages.nyc311.planner import _payload_sha256
+from packages.nyc311.planner import OWNER_REVIEW_READY, _payload_sha256
 from packages.run_lock import try_file_lock
 
 
@@ -96,7 +96,7 @@ def waiting(now):
         rows = s.scalars(
             select(FilingJob).where(
                 FilingJob.state.in_(
-                    ("awaiting_human_verification", owner_history.READY)
+                    ("awaiting_human_verification", OWNER_REVIEW_READY, owner_history.READY)
                 ),
                 FilingJob.filing_channel.in_(
                     (

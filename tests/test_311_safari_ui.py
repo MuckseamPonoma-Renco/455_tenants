@@ -126,6 +126,136 @@ def test_receipt_entry_is_available_after_choosing_manual_filing(client, held):
             browser.close()
 
 
+def test_paired_card_resumes_in_a_new_tab_without_another_job_or_alert(client, held):
+    from uuid import uuid4
+
+    jid, auth, notices = held
+    api = f"/operator/311/{jid}"
+    old = str(uuid4())
+    original = client.post(
+        api + "/safari/start", headers=auth, json={"attempt": old, "resumable": True}
+    ).json()
+    device = "fixture-resume-owner-" + "z" * 25
+    with push_device.edit("device") as data:
+        data["browser"] = {
+            "credential": push_device.digest(device),
+            "subscription": {"endpoint": "fixture"},
+            "safari_checked_at": 1,
+        }
+    bundle = client.get("/phone-311/311-review.user.js").text
+    attempts, values, tab = [], {}, {}
+
+    def route(req):
+        url = urlsplit(req.request.url)
+        if url.hostname == "fixture.invalid":
+            response = client.request(
+                req.request.method,
+                url.path,
+                headers=req.request.headers,
+                content=req.request.post_data,
+            )
+            req.fulfill(
+                status=response.status_code,
+                headers=dict(response.headers),
+                body=response.content,
+            )
+        elif url.hostname == "portal.311.nyc.gov" and url.path == "/article/":
+            req.fulfill(
+                content_type="text/html",
+                body="<h1>City article in the replacement tab</h1>",
+            )
+        else:
+            req.abort()
+
+    def gm(method, args):
+        if method == "getTab":
+            return tab
+        if method == "saveTab":
+            tab.update(args[0])
+            return True
+        if method == "getValue":
+            return values.get(args[0], args[1])
+        if method == "setValue":
+            values[args[0]] = args[1]
+            return True
+        if method == "deleteValue":
+            values.pop(args[0], None)
+            return True
+        if method == "listValues":
+            return list(values)
+        opts = args[0]
+        path = urlsplit(opts["url"]).path
+        if path.endswith("/safari/start"):
+            attempts.append(json.loads(opts["data"])["attempt"])
+        response = client.request(
+            opts["method"], path, headers=opts["headers"], content=opts.get("data")
+        )
+        return dict(
+            status=response.status_code,
+            responseText=response.text,
+            finalUrl=opts["url"],
+        )
+
+    with sync_playwright() as pw:
+        executable = Path(
+            os.environ.get("TENANT_TEST_WEBKIT_EXECUTABLE", pw.webkit.executable_path)
+        )
+        if not executable.is_file():
+            pytest.skip("WebKit browser is unavailable")
+        browser = pw.webkit.launch(executable_path=str(executable))
+        try:
+            ctx = browser.new_context(
+                viewport={"width": 390, "height": 844}, service_workers="block"
+            )
+            ctx.route("**/*", route)
+            ctx.expose_function("localGM", gm)
+            ctx.add_init_script(
+                """if(location.origin===TENANT) {
+              localStorage.setItem("311-alert-device",DEVICE);
+              if(location.pathname==="/phone-311/start") {
+                const GM={};
+                for(const key of ["getTab","saveTab","getValue","setValue","deleteValue","listValues"])
+                  GM[key]=(...a)=>localGM(key,a);
+                GM.xmlHttpRequest=o=>localGM("request",[{method:o.method,url:o.url,headers:o.headers,data:o.data}]).then(o.onload,o.onerror);
+                BUNDLE
+              }
+            }""".replace("TENANT", json.dumps(TENANT))
+                .replace("DEVICE", json.dumps(device))
+                .replace("BUNDLE", bundle)
+            )
+            page = ctx.new_page()
+            page.goto(TENANT + "/operator/311")
+            with ctx.expect_page() as opened:
+                page.get_by_role("link", name="Resume prefilled form").click()
+            expect(
+                opened.value.get_by_text("City article in the replacement tab")
+            ).to_be_visible(timeout=10000)
+            assert len(set(attempts)) == 1 and attempts[0] != old
+            assert any(v.get("form") == original for v in values.values())
+            assert (
+                client.post(
+                    api + "/safari/review-ready", headers=auth, json={"attempt": old}
+                ).status_code
+                == 409
+            )
+            assert (
+                client.post(
+                    api + "/safari/before-review",
+                    headers=auth,
+                    json={"attempt": attempts[0]},
+                ).status_code
+                == 200
+            )
+            assert len(notices) == 1
+            with get_session() as s:
+                assert (
+                    s.query(FilingJob).count() == 1
+                    and s.query(ServiceRequestCase).count() == 0
+                )
+        finally:
+            browser.close()
+
+
 @pytest.mark.parametrize(
     "engine,advances,via_notification",
     [("chromium", False, False), ("webkit", True, True), ("webkit", False, False)],
@@ -309,6 +439,7 @@ def test_icon_to_human_city_review_and_verified_case(
             context.route("**/*", route)
             page = context.new_page()
             page.goto(TENANT + setup)
+            expect(page.locator("#helper-setup")).to_be_hidden()
             page.get_by_role("button", name="Check Safari on NYC311").click(
                 timeout=7000, no_wait_after=True
             )

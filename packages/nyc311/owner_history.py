@@ -15,7 +15,7 @@ from packages.db import (
     ServiceRequestCase,
 )
 from packages.incident import source_observation as facts
-from packages.nyc311.planner import _payload_sha256, try_filing_lock
+from packages.nyc311.planner import OWNER_REVIEW_READY, _payload_sha256, try_filing_lock
 from packages.timeutil import normalize_timestamp, parse_ts_to_epoch
 
 KIND = "owner_elevator_history"
@@ -130,6 +130,7 @@ def _original_jobs(session, job_ids, rows, owner_id=None):
                 "failed",
                 "blocked_portal",
                 "awaiting_human_verification",
+                OWNER_REVIEW_READY,
                 "claimed",
                 "submitting",
                 "submission_unknown",

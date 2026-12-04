@@ -13,6 +13,100 @@ from packages.whatsapp.edited_alias import edited_equivalent
 
 
 @pytest.mark.parametrize(
+    ("quote", "side"),
+    [
+        ("Good morning, no north elevator", "north"),
+        ("No south lift right now.", "south"),
+    ],
+)
+def test_named_absence_reaches_the_filing_gate(quote, side):
+    observation = facts.deterministic_live_observation(quote)
+    assert observation and observation["state"] == "outage"
+    assert observation["asset"] == "elevator_" + side
+    assert facts.filing_condition(observation)
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        "No north elevator problems today.",
+        "No north elevator?",
+        "If there is no north elevator tomorrow, take the stairs.",
+        "My friend has no north elevator in her building.",
+        "No south lift yesterday.",
+    ],
+)
+def test_named_absence_is_not_inferred_from_a_different_assertion(quote):
+    assert facts.deterministic_live_observation(quote) is None
+    candidate = dict(
+        include=True,
+        category="elevator",
+        asset="elevator_north",
+        state="outage",
+        certainty="stated",
+        time_scope="current",
+        needs_review=False,
+        public_summary="North elevator unavailable.",
+        source_quote=quote,
+    )
+    assert not facts.filing_condition(candidate)
+
+
+@pytest.mark.parametrize(
+    ("quote", "side", "expected"),
+    [
+        ("North lift not going to basement.", "north", True),
+        (
+            "South elevator, when you get to the floor you chose, you have to press the open button.",
+            "south",
+            True,
+        ),
+        ("North elevator is not going to be modernized this week.", "north", False),
+        ("Press the open button to hold the door for someone.", "south", False),
+        (
+            "When you get to the floor you chose, you have to press the open button to hold it for someone.",
+            "south",
+            False,
+        ),
+        ("Is the North lift not going to the basement?", "north", False),
+    ],
+)
+def test_reviewed_floor_and_door_symptoms_have_concrete_filing_evidence(
+    quote, side, expected
+):
+    candidate = dict(
+        include=True,
+        category="elevator",
+        asset="elevator_" + side,
+        state="malfunction",
+        certainty="stated",
+        time_scope="current",
+        needs_review=False,
+        public_summary=quote,
+        source_quote=quote,
+    )
+    assert facts.filing_condition(candidate) is expected
+    assert not facts.filing_condition(dict(candidate, time_scope="past"))
+    assert not facts.filing_condition(dict(candidate, needs_review=True))
+
+
+def test_quoted_fragment_cannot_turn_no_problems_into_a_city_outage():
+    proposed = dict(
+        include=True,
+        category="elevator",
+        asset="elevator_north",
+        state="outage",
+        certainty="stated",
+        time_scope="current",
+        needs_review=False,
+        public_summary="North elevator unavailable.",
+        source_quote="No north elevator",
+    )
+    bound = facts.bind(proposed, "No north elevator problems today.")
+    assert "named_absence_is_only_a_fragment" in bound["validation_errors"]
+
+
+@pytest.mark.parametrize(
     "source,side",
     [
         ("Good evening, north isn't running at the moment", "north"),

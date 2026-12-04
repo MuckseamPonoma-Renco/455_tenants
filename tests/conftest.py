@@ -53,6 +53,7 @@ def client():
 
 @pytest.fixture(autouse=True)
 def isolated_model_provider_receipts(monkeypatch,tmp_path):
+    monkeypatch.setenv('SOURCE_QUALITY_STATUS_PATH', str(tmp_path / 'source-quality.json'))
     monkeypatch.setenv('NYC311_HANDOFF_DIR',str(tmp_path/'handoffs'))
     monkeypatch.setenv('NYC311_FORM_HEALTH_PATH',str(tmp_path/'form-health.json'))
     monkeypatch.setenv('NYC311_FILING_HEALTH_PATH',str(tmp_path/'filing-health.json'))
