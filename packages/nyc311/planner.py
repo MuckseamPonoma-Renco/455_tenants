@@ -227,7 +227,7 @@ def _equivalent_job_blocks_filing(
     has_event_identity: bool,
     now: datetime,
 ) -> bool:
-    if job.state in {"awaiting_approval", "approved", "pending", "claimed", "awaiting_human_verification", "blocked_portal"} | SUBMISSION_UNCERTAIN_JOB_STATES:
+    if job.state in EQUIVALENT_JOB_STATES - {"submitted"}:
         return True
     if job.state != "submitted":
         return False
@@ -510,6 +510,13 @@ def retire_ineligible_filing_jobs(session, *, incident_ids: Collection[str] | No
     return retired
 
 
+def _unattempted_destination(session) -> str:
+    if _env_bool("NYC311_PHONE_REVIEW_FIRST", False):
+        session.info["notify_owner_after_commit"] = True
+        return OWNER_REVIEW_READY
+    return "pending"
+
+
 def _refresh_filing_job_draft(job: FilingJob, inc: Incident, draft, payload_json: str) -> FilingJob:
     if job.state not in REFRESHABLE_JOB_STATES or _exhausted_failure(job):
         return job
@@ -646,6 +653,7 @@ def ensure_filing_job_for_incident(session, inc: Incident, *, trigger_message_id
             prior_notes = existing_job.notes
             existing_job.state = "pending"
             _refresh_filing_job_draft(existing_job, inc, draft, payload_json)
+            existing_job.state = _unattempted_destination(session)
             existing_job.updated_at = now_iso()
             existing_job.notes = _append_job_note(
                 f"reopened for newer live report {trigger_message_id}; prior skip retained: {prior_notes or ''}",
@@ -679,12 +687,11 @@ def ensure_filing_job_for_incident(session, inc: Incident, *, trigger_message_id
         session.add(job)
         return job
 
-    destination = OWNER_REVIEW_READY if _env_bool("NYC311_PHONE_REVIEW_FIRST", False) else "pending"
     job = FilingJob(
         dedupe_key=dedupe_key,
         incident_id=inc.incident_id,
         job_type="nyc311_file",
-        state=destination,
+        state=_unattempted_destination(session),
         priority=max(1, 100 - int(inc.severity or 0) * 10),
         filing_channel="portal_playwright",
         complaint_type=draft.complaint_type,
@@ -696,8 +703,6 @@ def ensure_filing_job_for_incident(session, inc: Incident, *, trigger_message_id
         updated_at=created_at,
     )
     session.add(job)
-    if destination == OWNER_REVIEW_READY:
-        session.info["notify_owner_after_commit"] = True
     return job
 
 
@@ -829,6 +834,10 @@ def claim_next_job(
             row.last_error = None
         if skip_if_already_owned(session, row):
             skipped += 1
+            continue
+        if not row.attempts and _unattempted_destination(session) == OWNER_REVIEW_READY:
+            row.state = OWNER_REVIEW_READY
+            row.updated_at = now_iso()
             continue
         row.state = "claimed"
         row.claimed_at = now_iso()

@@ -319,6 +319,25 @@ def test_owner_phone_mode_alerts_committed_whatsapp_job_without_a_portal_attempt
         assert filing_health.snapshot(s)["ready_for_owner"] == 1
 
 
+def test_phone_preference_recovers_a_verified_unattempted_mac_draft(client, held, monkeypatch):
+    from packages.nyc311 import planner
+
+    job_id, auth, _ = held
+    monkeypatch.setenv("NYC311_PHONE_REVIEW_FIRST", "1")
+    with get_session() as session:
+        job = session.get(FilingJob, job_id)
+        job.state = "pending"
+        job.attempts = 0
+        job.last_error = None
+        session.commit()
+        claimed, _ = planner.claim_next_job(session)
+        session.commit()
+        assert claimed is None
+        assert job.state == planner.OWNER_REVIEW_READY
+        assert job.attempts == 0
+    assert client.get(f"/operator/311/{job_id}", headers=auth).json()["can_open"]
+
+
 def test_paired_phone_can_move_only_its_unreviewed_draft_once(client, held):
     from uuid import uuid4
 
