@@ -483,6 +483,22 @@ def _extract_visible_rows(page: Page) -> list[dict[str, Any]]:
         f"""
         () => {{
           const nodes = Array.from(document.querySelectorAll({MESSAGE_NODE_SELECTOR!r}));
+          function messageText(root) {{
+            const emoji = /^(?:[0-9#*]\\uFE0F?\\u20E3|[\\p{{Extended_Pictographic}}\\p{{Regional_Indicator}}\\p{{Emoji_Modifier}}\\u200D\\uFE0F]+)$/u;
+            const inline = Array.from(root.querySelectorAll('img[alt]')).filter(img => emoji.test(img.alt));
+            if (!inline.length) return (root.innerText || '').trim();
+            // Read text nodes and visible emoji alternatives in order without changing WhatsApp's DOM.
+            function read(node) {{
+              if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || '';
+              if (node.nodeType !== Node.ELEMENT_NODE) return '';
+              if (node.hidden || getComputedStyle(node).display === 'none') return '';
+              if (node.tagName === 'IMG') return inline.includes(node) ? node.alt : '';
+              if (node.tagName === 'BR') return '\\n';
+              const value = Array.from(node.childNodes, read).join('');
+              return node !== root && /^(?:DIV|P)$/.test(node.tagName) ? '\\n'+value+'\\n' : value;
+            }}
+            return read(root).trim();
+          }}
           return nodes.map((node, domIndex) => {{
             const captureId = `tenant-capture-${{Date.now()}}-${{domIndex}}-${{Math.random().toString(36).slice(2)}}`;
             node.setAttribute('data-tenant-capture-id', captureId);
@@ -493,7 +509,7 @@ def _extract_visible_rows(page: Page) -> list[dict[str, Any]]:
               .filter(el => !el.closest(quotedSelector))
               .filter(el => !el.parentElement?.closest(selectableSelector)
                 || !node.contains(el.parentElement.closest(selectableSelector)))
-              .map(el => (el.innerText || '').trim())
+              .map(messageText)
               .filter(Boolean);
             const links = Array.from(node.querySelectorAll('a[href]'))
               .map(el => (el.href || '').trim())
@@ -555,7 +571,7 @@ def _extract_visible_rows(page: Page) -> list[dict[str, Any]]:
             if (node.querySelector('[data-icon="document"], [data-testid*="media-document"], a[download]')) mediaKinds.push('document');
             if (node.querySelector('[data-icon="audio-download"], audio, [data-testid*="audio-player"]')) mediaKinds.push('audio');
             const replyLabel = Array.from(node.querySelectorAll('[aria-label*="Quoted"], [data-testid*="quoted"]'))
-              .map(el => (el.innerText || '').trim())
+              .map(messageText)
               .filter(Boolean)
               .join('\\n')
               .trim();
