@@ -24,6 +24,11 @@ def start_page():
     return FileResponse(STATIC / "start.html", media_type="text/html", headers=HEADERS)
 
 
+@router.get("/phone-311/launch.js")
+def launch_script():
+    return FileResponse(STATIC / "launch.js", media_type="application/javascript", headers=HEADERS)
+
+
 @router.get("/phone-311/311-review.user.js")
 def helper_script():
     origin = urlsplit(os.environ.get("PUBLIC_BASE_URL", ""))

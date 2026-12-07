@@ -1,10 +1,18 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer"><meta name="robots" content="noindex">
-<title>311 in Safari</title><link rel="stylesheet" href="/operator/311.css"></head>
+<title>311 in Safari</title><link rel="stylesheet" href="/operator/311.css"><script src="/phone-311/launch.js" defer></script></head>
 <body><main><h1>311 in Safari</h1>
-<p id="helper-state" role="status">Open this page in Safari and enable the 311 helper to prepare the city form on this phone.</p>
+<p id="helper-state" role="status">Safari’s 311 helper opens the complaint selected in 311 Alerts.</p>
 <button id="start-review" type="button" hidden>Prepare my NYC311 review</button>
+<section id="safari-handoff" hidden>
+<p>This complaint needs a Safari tab that can run your helper.</p>
+<p><a class="action" id="launch-safari">Open this complaint in Safari</a></p>
+<p>If this window has a Done button, the Safari compass in its toolbar also opens the complaint in Safari. To move it manually, copy the link and paste it into Safari’s address bar.</p>
+<button type="button" id="copy-complaint">Copy complaint link</button>
+<p role="status" id="copy-status"></p>
+<p>If you are already in Safari, open the Page Menu and check Userscripts’ access to this site.</p>
+</section>
 <details id="helper-setup"><summary>Safari helper settings</summary>
 <ol>
 <li>Install <a href="https://apps.apple.com/us/app/userscripts/id1463298887" rel="noreferrer">Userscripts from the App Store</a>. Open it and choose a script folder if asked.</li>
