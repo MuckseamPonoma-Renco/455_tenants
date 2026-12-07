@@ -26,7 +26,7 @@ from packages.public_records.config import building_bbl_compact, building_bin, s
 from packages.public_records.elevator_scope import describes_elevator_replacement_scope
 from packages.public_records.hearings import current_oath_hearing_outcome
 from packages.public_records.normalize import normalize_record, semantic_raw_hash
-from packages.public_records.nyc_open_data import fetch_rows, query_url
+from packages.public_records.nyc_open_data import TemporarySourceFailure, fetch_rows, query_url
 from packages.public_records.verification import apply_machine_verification
 from packages.public_records.source_state import record_source_results, watchdog_source_health
 from packages.public_records.source_queries import query_specs, oath_ticket_query_specs, electrical_is_elevator_related, normalize_ticket_reference
@@ -148,7 +148,34 @@ def _fetch_error_payload(source_key: str, params: dict[str, str], exc: Exception
     }
 
 
-def fetch_public_record_rows() -> list[tuple[str, dict[str, Any], str]]:
+def fetch_public_record_rows() -> PublicRecordFetchBatch:
+    # Retry a transiently failed query after the other sources have had a turn.
+    # Verified pages belong only to this refresh. Rebuild the joins if a parent recovers.
+    completed = {}
+    permanent_errors = {}
+    retry_needed = False
+
+    def read(source, params, *, limit):
+        nonlocal retry_needed
+        key = (source.key, tuple(sorted(params.items())), limit)
+        if key in permanent_errors:
+            raise permanent_errors[key]
+        if key not in completed:
+            try:
+                completed[key] = fetch_rows(source, params, limit=limit)
+            except TemporarySourceFailure:
+                retry_needed = True
+                raise
+            except Exception as exc:
+                permanent_errors[key] = exc
+                raise
+        return completed[key]
+
+    batch = _collect_public_record_rows(read)
+    return _collect_public_record_rows(read) if retry_needed and completed else batch
+
+
+def _collect_public_record_rows(read) -> PublicRecordFetchBatch:
     global LAST_FETCH_ERRORS, LAST_SUCCESSFUL_CONTACT_REGISTRATION_IDS, LAST_SEEN_CONTACT_KEYS_BY_REGISTRATION
     sources = _source_map()
     fetched = PublicRecordFetchBatch()
@@ -175,7 +202,7 @@ def fetch_public_record_rows() -> list[tuple[str, dict[str, Any], str]]:
         receipt["query_count"] += 1
         url = query_url(source, {"$limit": str(limit), **params})
         try:
-            return url, fetch_rows(source, params, limit=limit), True
+            return url, read(source, params, limit=limit), True
         except Exception as exc:
             error = _fetch_error_payload(source_key, params, exc)
             errors.append(error)
@@ -443,8 +470,9 @@ def sync_public_records(session, *, baseline: bool | None = None, fetched_rows=N
     return counts
 
 
-def sync_replacement_watchdog(session) -> dict[str, Any]:
-    fetched_rows = fetch_public_record_rows()
+def sync_replacement_watchdog(session, *, fetched_rows=None) -> dict[str, Any]:
+    if fetched_rows is None:
+        fetched_rows = fetch_public_record_rows()
     project = ensure_default_project(session)
     counts = sync_public_records(session, fetched_rows=fetched_rows)
     actions = evaluate_project_rules(session)

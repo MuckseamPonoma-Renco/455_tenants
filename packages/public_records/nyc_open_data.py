@@ -20,6 +20,10 @@ class SocrataError(RuntimeError):
     pass
 
 
+class TemporarySourceFailure(SocrataError):
+    """All request-level attempts failed with a transport or server error."""
+
+
 class SocrataIncompleteError(SocrataError):
     """A query did not establish that all matching source rows were returned."""
 
@@ -88,7 +92,8 @@ def _get_json(client: httpx.Client, source: SourceConfig, url: str, params: dict
             status = getattr(getattr(exc, "response", None), "status_code", None)
             retryable_status = status is not None and (status >= 500 or status == 429)
             if attempt >= attempts or (status is not None and not retryable_status):
-                raise SocrataError(f"{source.key} request failed: {type(exc).__name__}" + (f" HTTP {status}" if status else "")) from exc
+                error = TemporarySourceFailure if status is None or status >= 500 else SocrataError
+                raise error(f"{source.key} request failed: {type(exc).__name__}" + (f" HTTP {status}" if status else "")) from exc
             time.sleep(_retry_delay(getattr(exc, "response", None), attempt))
     if isinstance(payload, dict) and payload.get("error"):
         raise SocrataError(f"{source.key} query failed: {payload.get('message')}")

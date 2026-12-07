@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import sys
 import time
@@ -28,6 +29,7 @@ from packages.nyc311.portal_worker import run_portal_filing_once, release_verifi
 from packages.nyc311 import session_health, form_contract, filing_health
 from packages.worker_jobs import full_resync_sheets, process_pending_messages, resync_replacement_watchdog, sync_311_statuses
 from packages.worker_jobs import retry_failed_model_reviews
+from packages.public_records.sync import fetch_public_record_rows
 from packages.llm.openai_client import llm_enabled
 from scripts.audit_public_tenant_log import run_audit as run_public_tenant_log_audit
 
@@ -90,11 +92,12 @@ def _run_work_step(label: str, func, *, poll_seconds: int):
     return _run_step(label, func)
 
 
-def _run_watchdog_step(*, poll_seconds: int, interval_seconds: int) -> dict:
+def _run_watchdog_step(*, poll_seconds: int, interval_seconds: int, fetched=None) -> dict:
     _write_automation_status(state="working", poll_seconds=poll_seconds)
-    update_watchdog_status(state="working", interval_seconds=interval_seconds)
+    if fetched is None:
+        update_watchdog_status(state="working", interval_seconds=interval_seconds)
     try:
-        result = resync_replacement_watchdog()
+        result = resync_replacement_watchdog() if fetched is None else resync_replacement_watchdog(fetched_rows=fetched.result())
     except Exception as exc:
         result = {"ok": False, "source_errors": None, "sheet_errors": None}
         update_watchdog_status(
@@ -129,6 +132,17 @@ def _refresh_filing_snapshot():
         notice = _run_step("311 verification alert", dispatch)
         write_automation_status(filing_health._path(), verification_alert=notice or {"state":"error"})
     return counts
+
+
+def _poll_watchdog(executor, pending, *, poll_seconds, interval_seconds):
+    # Only network reads run off-loop. Database commits, Sheet publication and
+    # status writes keep their usual serial ordering in the automation process.
+    if pending is None:
+        update_watchdog_status(state="working", interval_seconds=interval_seconds)
+        return executor.submit(fetch_public_record_rows), None
+    if not pending.done():
+        return pending, None
+    return None, _run_watchdog_step(poll_seconds=poll_seconds, interval_seconds=interval_seconds, fetched=pending)
 
 
 def _watchdog_next_delay(result: object, interval_seconds: int) -> int:
@@ -290,6 +304,8 @@ def main() -> None:
     _write_automation_status(state="ready", poll_seconds=poll_seconds)
 
     next_status_sync_at = time.monotonic() if status_sync_seconds > 0 else None
+    watchdog_reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="public-records") if public_record_interval_seconds else None
+    watchdog_pending = None
     next_public_record_sync_at = time.monotonic() if public_record_interval_seconds > 0 else None
     if public_record_interval_seconds == 0:
         update_watchdog_status(state="disabled", interval_seconds=0)
@@ -357,11 +373,11 @@ def main() -> None:
                 next_public_tenant_log_audit_at = time.monotonic() + public_tenant_log_audit_seconds
 
             if next_public_record_sync_at is not None and now >= next_public_record_sync_at:
-                result = _run_watchdog_step(poll_seconds=poll_seconds, interval_seconds=public_record_interval_seconds)
+                watchdog_pending, result = _poll_watchdog(watchdog_reader, watchdog_pending, poll_seconds=poll_seconds, interval_seconds=public_record_interval_seconds)
                 if result is not None:
                     _log(f"replacement watchdog sync result: {result}")
                     did_work = True
-                next_public_record_sync_at = time.monotonic() + _watchdog_next_delay(result, public_record_interval_seconds)
+                    next_public_record_sync_at = time.monotonic() + _watchdog_next_delay(result, public_record_interval_seconds)
 
             if next_status_sync_at is not None and now >= next_status_sync_at:
                 result = _run_work_step("status sync", sync_311_statuses, poll_seconds=poll_seconds)

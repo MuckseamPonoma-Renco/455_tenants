@@ -368,9 +368,9 @@ def sync_public_records():
     return result
 
 
-def resync_replacement_watchdog():
+def resync_replacement_watchdog(*, fetched_rows=None):
     with get_session() as session:
-        result = sync_replacement_watchdog_impl(session)
+        result = sync_replacement_watchdog_impl(session, fetched_rows=fetched_rows)
         session.commit()
     result = _complete_watchdog_sync(result)
     append_audit_event("RESYNC_REPLACEMENT_WATCHDOG", None, result)
