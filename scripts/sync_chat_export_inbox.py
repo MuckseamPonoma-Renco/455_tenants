@@ -396,16 +396,26 @@ def _sync_once_unlocked(
             pending_is_newest = True
     if pending is not None and pending_is_newest:
         fingerprint = file_fingerprint(pending)
-        state["last_pending_fingerprint"] = fingerprint
-        state["last_error"] = f"waiting for complete iCloud export: {pending}"
-        save_state(state_path, state)
-        return {
-            "ok": True,
-            "action": "waiting_for_download",
-            "source": str(pending),
-            "fingerprint": fingerprint,
-            "state_path": str(state_path),
-        }
+        staged = Path(state.get("last_staged_export") or "")
+        already_audited = (
+            not force and fingerprint == state.get("last_processed_fingerprint")
+            and _is_ready_export(staged)
+            and _same_export_identity(file_fingerprint(staged), fingerprint)
+            and (state.get("last_result") or {}).get("audit_summary", {}).get("ok") is True
+        )
+        if already_audited:
+            source = pending  # The unchanged check below uses metadata only.
+        else:
+            state["last_pending_fingerprint"] = fingerprint
+            state["last_error"] = f"waiting for complete iCloud export: {pending}"
+            save_state(state_path, state)
+            return {
+                "ok": True,
+                "action": "waiting_for_download",
+                "source": str(pending),
+                "fingerprint": fingerprint,
+                "state_path": str(state_path),
+            }
     if source is None:
         state.pop("last_pending_fingerprint", None)
         _clear_failure_state(state)

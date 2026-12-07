@@ -11,6 +11,8 @@ import json
 import os
 import re
 
+from packages.incident.elevator_controls import control_observation
+
 VERSION = 1
 CATEGORIES = [
     "elevator",
@@ -124,7 +126,7 @@ def deterministic_live_observation(text: str) -> dict | None:
         text,re.I)
     ride=_direct_ride(text)
     negative = CURRENT_NAMED_OUTAGE.fullmatch(text) or CURRENT_NAMED_ABSENCE.fullmatch(text)
-    observation = passenger_stop_observation(text)
+    observation = control_observation(text) or passenger_stop_observation(text)
     if observation is None:
         if ride or negative:
             side = (ride or negative).group(1).lower()
@@ -581,6 +583,9 @@ def bind(
         if isinstance(observation, dict)
         else {}
     )
+    controls = control_observation(text)
+    if controls:
+        result.update(controls)
     ride = _direct_ride(text)
     floor_access = _qualified_floor_access(text)
     if floor_access:
@@ -845,6 +850,10 @@ def filing_condition(observation: dict | None) -> bool:
     if observation.get("context_evidence"):
         return True
     quote = observation.get("source_quote", "")
+    control = control_observation(quote)
+    if control:
+        return (control["time_scope"] == "current" and control["state"] == observation["state"]
+                and control["asset"] == observation.get("asset"))
     asserted = declarative_elevator_text(quote)
     if not asserted or asserted.rstrip().endswith("?"):
         return False
