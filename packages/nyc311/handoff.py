@@ -16,6 +16,7 @@ from packages.db import FilingJob, ServiceRequestCase
 from packages.nyc311 import owner_history
 from packages.nyc311.planner import (
     OWNER_REVIEW_READY,
+    PendingSourceReview,
     _filing_payload_is_current,
     _payload_sha256,
     assisted_preview_payload,
@@ -120,6 +121,7 @@ def view(session, job, now):
         "mac_available": not owner_history.is_history(job),
     }
     if job.state == "submitted":
+        base["receipt_observed"] = json.loads(job.payload_json or "{}").get("incident", {}).get("start_ts")
         base["receipt"] = session.scalar(
             select(ServiceRequestCase.service_request_number).where(
                 ServiceRequestCase.filing_job_id == job.job_id
@@ -146,6 +148,8 @@ def view(session, job, now):
     else:
         try:
             payload = actionable(session, job, now)
+        except PendingSourceReview:
+            return {**base, "pending_source_review": True}
         except ValueError:
             return base
         base["can_open"] = True
@@ -164,7 +168,7 @@ def owner_started(job):
     return int(match[1]) if match and match[2] == _payload_sha256(job) else None
 
 
-def phone_work(session, now):
+def phone_queue(session, now):
     """Recover current owner handoffs from the filing queue when the phone icon opens."""
     jobs = session.scalars(
         select(FilingJob)
@@ -185,6 +189,7 @@ def phone_work(session, now):
         .order_by(FilingJob.job_id)
     )
     work = []
+    pending = 0
     for job in jobs:
         if job.state not in (
             "awaiting_human_verification",
@@ -196,6 +201,8 @@ def phone_work(session, now):
             info = view(session, job, now)
         except ValueError:
             continue
+        if info.get("pending_source_review"):
+            pending += 1
         if info["can_open"] or info["owner_filing"]:
             work.append(
                 {
@@ -204,18 +211,32 @@ def phone_work(session, now):
                     "observed": info["observed"],
                 }
             )
-    return sorted(work, key=lambda item: parse_ts_to_epoch(item["observed"]) or 0, reverse=True)
+    work.sort(key=lambda item: parse_ts_to_epoch(item["observed"]) or 0, reverse=True)
+    result = {"items": work}
+    if pending:
+        result["pending_source_reviews"] = pending
+    return result
 
 
-def last_verified_safari_case(session):
-    # The Safari reconciler assigns this source only after the city's independent lookup.
-    return session.scalar(
-        select(ServiceRequestCase.service_request_number)
+def phone_work(session, now):
+    return phone_queue(session, now)["items"]
+
+
+def last_verified_phone_case(session):
+    # Use the city's filing time: an old receipt may be recovered days later.
+    row = session.execute(
+        select(ServiceRequestCase.service_request_number, ServiceRequestCase.submitted_at)
         .join(FilingJob, ServiceRequestCase.filing_job_id == FilingJob.job_id)
-        .where(ServiceRequestCase.source == "owner_safari_receipt", FilingJob.state == "submitted")
-        .order_by(ServiceRequestCase.id.desc())
+        .where(
+            ServiceRequestCase.source.in_(("owner_safari_receipt", "owner_phone_receipt")),
+            FilingJob.state == "submitted",
+        )
+        .order_by(ServiceRequestCase.submitted_at.desc().nulls_last(), ServiceRequestCase.id.desc())
         .limit(1)
-    )
+    ).first()
+    if row is None:
+        return {}
+    return {"last_verified_case": row.service_request_number, "last_case_filed_at": row.submitted_at}
 
 
 def reserve_for_phone(session, job, now):

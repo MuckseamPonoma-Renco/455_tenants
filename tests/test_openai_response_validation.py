@@ -48,7 +48,7 @@ def fake_api(monkeypatch, responses):
     return calls
 
 
-@pytest.mark.parametrize('status,code', [(429, 'insufficient_quota'), (429, 'credit_balance_exhausted'), (401, 'invalid_api_key'), (400, 'invalid_request')])
+@pytest.mark.parametrize('status,code', [(429, 'insufficient_quota'), (429, 'credit_balance_exhausted'), (401, 'invalid_api_key'), (400, 'invalid_request'), (404, 'model_not_found')])
 def test_account_errors_are_not_retried_through_another_endpoint(monkeypatch, status, code):
     calls = fake_api(monkeypatch, [(status, {'error': {'code': code, 'message': 'PRIVATE MESSAGE'}})])
     with pytest.raises(api.OpenAIError) as exc:

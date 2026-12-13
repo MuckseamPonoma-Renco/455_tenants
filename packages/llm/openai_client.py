@@ -127,6 +127,13 @@ def call_openai_json(prompt: str, model: str, max_output_tokens: int = 220, *, r
 
         # Only an unavailable endpoint justifies a compatibility fallback.
         # Billing, authentication and request errors must not trigger a second call.
+        if r.status_code == 404:
+            try:
+                model_missing = (r.json().get("error") or {}).get("code") == "model_not_found"
+            except (ValueError, AttributeError):
+                model_missing = False
+            if model_missing:
+                raise _api_error(r)
         if r.status_code not in {404, 405, 501}:
             raise _api_error(r)
         request = {

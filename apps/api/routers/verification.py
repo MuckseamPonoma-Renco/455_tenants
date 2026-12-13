@@ -14,7 +14,7 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from packages.db import ServiceRequestCase, get_session
-from packages.nyc311 import handoff
+from packages.nyc311 import handoff, phone_browser
 from packages.nyc311.planner import _payload_sha256, try_filing_lock
 from packages.nyc311.portal import lookup_service_request_status
 from packages.nyc311.tracker import (
@@ -187,6 +187,9 @@ def receive(
         )
         if existing and existing.filing_job_id == job_id and job.state == "submitted":
             return JSONResponse(handoff.view(s, job, time.time()), headers=HEADERS)
+        pending = phone_browser.tag(job, "Safari city receipt")
+        if pending and pending.partition("/")[0] != number:
+            raise HTTPException(409, "Safari already returned a different city receipt for this complaint.", headers=HEADERS)
         reported = handoff.match_owner_receipt(job, number, lookup, time.time())
         if (
             not reported

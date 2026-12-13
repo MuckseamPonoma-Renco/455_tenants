@@ -134,12 +134,10 @@ def phone_work(authorization: str | None = Header(default=None)):
     def action():
         push_device.authorize_device(bearer(authorization))
         with get_session() as session:
-            items = handoff.phone_work(session, time.time())
-            if not items:
-                number = handoff.last_verified_safari_case(session)
-                if number:
-                    return {"items": [], "last_verified_case": number}
-            return {"items": items}
+            queue = handoff.phone_queue(session, time.time())
+            if not queue["items"]:
+                queue.update(handoff.last_verified_phone_case(session))
+            return queue
 
     return response(action)
 

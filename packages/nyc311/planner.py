@@ -372,6 +372,10 @@ def live_source_hold(session, payload: dict) -> str | None:
     return None
 
 
+class PendingSourceReview(ValueError):
+    """The draft is current but a newer tenant message still needs review."""
+
+
 def assisted_preview_payload(session, job_id: int) -> dict:
     """Only a currently eligible, source-bound, known pre-submit job may be rehearsed."""
     job = session.get(FilingJob, job_id)
@@ -388,7 +392,10 @@ def assisted_preview_payload(session, job_id: int) -> dict:
         raise ValueError("Another filing owns this evidence")
     payload = json.loads(job.payload_json)
     from packages.incident import source_observation as observations
-    if not observations.required() or live_source_hold(session, payload):
+    hold = live_source_hold(session, payload)
+    if hold == "newer or same-minute tenant evidence awaiting review":
+        raise PendingSourceReview("Preview requires current, verified tenant evidence")
+    if not observations.required() or hold:
         raise ValueError("Preview requires current, verified tenant evidence")
     return payload
 

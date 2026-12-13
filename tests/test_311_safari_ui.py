@@ -524,7 +524,13 @@ def test_icon_to_human_city_review_and_verified_case(
             card = context.new_page()
             card.goto(TENANT + "/operator/311")
             expect(card.locator("#description")).to_have_text(real_view["description"])
-            expect(card.locator("#status")).to_contain_text("ready in your original NYC311 Safari tab")
+            expect(card.locator("#status")).to_contain_text("Your form reached Review")
+            recovery = card.get_by_text("Already have a NYC311 case number?", exact=True)
+            expect(card.locator("#receipt")).to_be_hidden()
+            recovery.click()
+            expect(card.get_by_role("button", name="Verify and save receipt")).to_be_visible()
+            expect(card.locator("#routes")).to_be_hidden()
+            recovery.click()
             expect(card.locator("#receipt")).to_be_hidden()
             expect(card.locator("#safari-review")).to_be_hidden()
             # A second Safari tab can direct the owner back, but cannot reserve
@@ -575,10 +581,9 @@ def test_icon_to_human_city_review_and_verified_case(
         finally:
             browser.close()
     assert client.get(f"/operator/311/{jid}", headers=auth).json()["receipt"] == NUMBER
-    assert client.get("/operator/311-push/work", headers=private).json() == {
-        "items": [],
-        "last_verified_case": NUMBER,
-    }
+    latest = client.get("/operator/311-push/work", headers=private).json()
+    assert latest["items"] == [] and latest["last_verified_case"] == NUMBER
+    assert datetime.fromisoformat(latest["last_case_filed_at"]).tzinfo is not None
     with get_session() as s:
         assert s.query(ServiceRequestCase).count() == s.query(FilingJob).count() == 1
     assert sheet == [True]
@@ -630,5 +635,41 @@ def test_iphone_landing_without_extension_can_carry_the_selected_draft_to_safari
             assert all(path.startswith(("/phone-311/", "/operator/311.css")) for _, path in paths)
             assert client.get(f"/operator/311/{job}", headers=auth).json()["can_open"]
             assert len(notices) == 1
+        finally:
+            browser.close()
+
+
+def test_returning_to_an_old_receipt_displays_the_newer_verified_case(client):
+    # Model the Home Screen app being resumed on its earlier receipt after filing in Safari.
+    with sync_playwright() as pw:
+        exe = Path(os.environ.get("TENANT_TEST_WEBKIT_EXECUTABLE", pw.webkit.executable_path))
+        if not exe.is_file():
+            pytest.skip("WebKit browser is unavailable")
+        browser = pw.webkit.launch(executable_path=str(exe))
+        try:
+            page = browser.new_page()
+            page.add_init_script("localStorage.setItem('311-alert-device','paired-device')")
+            def route(req):
+                path = urlsplit(req.request.url).path
+                if path == "/operator/311/120":
+                    req.fulfill(json={"state":"submitted","receipt":"311-11111111",
+                                      "receipt_observed":"2026-12-08T12:20:00Z"})
+                elif path == "/operator/311-push/work":
+                    req.fulfill(json={"items":[], "last_verified_case":"311-22222222",
+                                      "last_case_filed_at":"2026-12-13T15:26:00Z"})
+                elif path.startswith("/operator/311-push/"):
+                    req.fulfill(json={})
+                elif req.request.method == "GET" and urlsplit(req.request.url).hostname == "fixture.invalid":
+                    res = client.get(path)
+                    req.fulfill(status=res.status_code, headers=dict(res.headers), body=res.content)
+                else:
+                    req.abort()
+            page.route("**/*", route)
+            page.goto(TENANT + "/operator/311#120." + "a" * 64)
+            expect(page.locator("#status")).to_contain_text("311-11111111")
+            expect(page.locator("#status")).to_contain_text("Dec 8")
+            page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+            expect(page.locator("#status")).to_contain_text("311-22222222")
+            expect(page.locator("#status")).to_contain_text("Dec 13")
         finally:
             browser.close()
