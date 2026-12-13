@@ -27,6 +27,7 @@ async function request(action="", data) {
 async function refresh() {
   clearTimeout(timer);
   const v=await request();
+  el("all-complaints").hidden=!localStorage.getItem("311-alert-device");
   const messages={
     owner_history_ready:"Check the filled details, then open NYC311 to verify and submit. The case number returns automatically.",
     owner_review_ready:"Your elevator report is ready. Open its filled NYC311 form to verify and submit.",
@@ -35,15 +36,16 @@ async function refresh() {
     submitting:"Submission is in progress. Wait for the receipt.",
     submission_unknown:"The outcome requires receipt reconciliation.",
     skipped:"This report is no longer current. A new observation is needed.",
-    submitted:v.receipt ? "Verified NYC311 case "+v.receipt+"." : "Checking the city receipt."
+    submitted:v.receipt ? "Verified NYC311 case "+v.receipt+(v.receipt_observed ? " for the report observed "+format(v.receipt_observed) : "")+"." : "Checking the city receipt."
   };
   el("heading").textContent=v.state==="submitted" ? "Your 311 receipt" :
     v.owner_filing && !v.safari_filing ? "Your manual 311 filing" : "Your prepared 311 complaint";
   const windowOpen=Date.now()<Date.parse(v.expires);
-  el("status").textContent=v.phone_receipt_pending ? "NYC311 issued a number. Checking it against the city record." :
+  el("status").textContent=v.pending_source_review ? "Checking newer tenant messages before this complaint can be filed." :
+    v.phone_receipt_pending ? "NYC311 issued a number. Checking it against the city record." :
     v.state==="submission_unknown" ? messages.submission_unknown :
     v.safari_filing && !windowOpen ? "The filing window has ended. Keep the original city tab for its receipt." :
-    v.safari_review_ready ? "Your filled form is ready in your original NYC311 Safari tab. Complete verification and tap Complete and Submit there. The case number will appear here." :
+    v.safari_review_ready ? "Your form reached Review in NYC311. If you submitted, keep the confirmation tab open so its number can return here. If you still see Review, finish verification and tap Complete and Submit once if the page stays open." :
     v.safari_filing ? "Your complaint is open in Safari. Choose the existing NYC311 tab to continue. Its case number will appear here automatically." :
     v.owner_filing ? "You have reserved this complaint for phone filing." :
     (v.state==="awaiting_human_verification" && !v.can_open ? "The report needs fresh evidence or another review before filing." :
@@ -68,10 +70,25 @@ async function refresh() {
     el("safari-return").textContent=resumeRevision ? "Resume prefilled form" : "Open Safari to continue";
     if(resumeRevision) el("status").textContent="Your draft can continue in Safari. Resume it here to fill the city form for this same complaint.";
   }
-  el("manual").hidden=!v.owner_filing || v.safari_filing || v.phone_receipt_pending;
+  el("manual").hidden=!v.owner_filing || v.phone_receipt_pending || (v.safari_filing && !v.safari_review_ready);
+  if (v.owner_filing && !v.safari_filing) el("receipt-entry").open=true;
   el("routes").hidden=!v.can_file;
   if (v.phone_receipt_pending || ["claimed","submitting","submission_unknown","owner_history_ready","owner_review_ready","awaiting_human_verification"].includes(v.state))
     timer=setTimeout(()=>run(refresh),15000);
+  return v;
+}
+async function refreshOnReturn() {
+  const card = await refresh();
+  const device = localStorage.getItem("311-alert-device");
+  if (!device || !card.receipt) return;
+  const response = await fetch("/operator/311-push/work", {
+    cache:"no-store", credentials:"omit", headers:{Authorization:"Bearer "+device},
+  });
+  if (!response.ok) return;
+  const queue = await response.json();
+  if (queue.items.length || queue.pending_source_reviews ||
+      (queue.last_verified_case && queue.last_verified_case !== card.receipt))
+    location.replace("/operator/311");
 }
 async function run(fn) {
   if (busy) return;
@@ -123,9 +140,10 @@ if (match) {
       body:JSON.stringify({attempt,revision:resumeRevision})}).catch(()=>{});
   });
   run(refresh);enableSafariTap().catch(()=>{});
+  window.addEventListener("pageshow", e => { if (e.persisted) run(refreshOnReturn); });
   document.addEventListener("visibilitychange",()=>{
     if(!document.hidden) {
-      run(refresh);
+      run(refreshOnReturn);
       enableSafariTap().catch(()=>{});
     }
   });

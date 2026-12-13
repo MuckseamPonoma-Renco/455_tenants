@@ -49,17 +49,22 @@ if (!match) {
     }).catch(showError);
   }
 
+  let workTimer;
   async function loadWork() {
-    const {items, last_verified_case} = await api("work", device);
+    clearTimeout(workTimer);
+    const {items, last_verified_case, last_case_filed_at, pending_source_reviews} = await api("work", device);
     const list = el("work-list");
     list.replaceChildren();
     list.hidden = true;
-    if (items.length === 1) {
+    if (items.length === 1 && !pending_source_reviews) {
       location.replace(items[0].url);
       return;
     }
-    if (items.length) el("status").textContent = "Choose the complaint to review.";
-    else if (last_verified_case) el("status").textContent = "Last verified NYC311 case "+last_verified_case+".";
+    if (pending_source_reviews) {
+      el("status").textContent = "Checking newer tenant messages before the affected complaints can be filed.";
+      if (!document.hidden) workTimer = setTimeout(() => loadWork().catch(showError), 30000);
+    } else if (items.length) el("status").textContent = "Choose the complaint to review.";
+    else if (last_verified_case) el("status").textContent = "No complaints are waiting. Last verified case "+last_verified_case+(last_case_filed_at ? ", filed "+format(last_case_filed_at) : "")+".";
     else el("status").textContent = "No complaints are waiting for you.";
     for (const item of items) {
       const li = document.createElement("li");

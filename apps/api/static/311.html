@@ -25,10 +25,12 @@
 <section id="manual" hidden>
 <div id="routes"><p>Use the complaint details above to file once.</p>
 <a href="tel:+12126399675">Call NYC311</a> · <a href="https://portal.311.nyc.gov/article/?kanumber=KA-02015" target="_blank" rel="noreferrer noopener">Open the official city form</a></div>
+<details id="receipt-entry"><summary>Already have a NYC311 case number?</summary>
 <form id="receipt"><label for="number">City service-request number</label>
 <input id="number" type="text" placeholder="311-12345678" autocomplete="off" required>
 <label class="attest"><input id="attest" type="checkbox" required> NYC311 issued this number for the complaint shown here.</label>
-<button type="submit">Verify and save receipt</button></form></section>
+<button type="submit">Verify and save receipt</button></form></details></section>
+<p id="all-complaints" hidden><a href="/operator/311">All complaints</a></p>
 <p id="error" role="alert"></p>
 <section id="setup" hidden>
 <ul id="work-list" hidden></ul>

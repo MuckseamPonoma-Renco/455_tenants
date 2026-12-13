@@ -113,6 +113,38 @@ async function deliverReceipt(receipt) {
     }
   }
 }
+async function captureSummary() {
+  let summaryId = new URLSearchParams(location.search).get("id");
+  const receipt = await new Promise((resolve) => {
+    const changes = new MutationObserver(check);
+    function finish(value) {
+      changes.disconnect();
+      window.removeEventListener("pageshow", check);
+      window.removeEventListener("popstate", check);
+      document.removeEventListener("visibilitychange", check);
+      resolve(value);
+    }
+    function check() {
+      const id = new URLSearchParams(location.search).get("id");
+      if (step() !== "/sr-summary" || (summaryId && id !== summaryId)) {
+        finish(null);
+        return;
+      }
+      summaryId = id;
+      const candidate = cityReceipt(state.previous);
+      if (candidate) finish(candidate);
+    }
+    changes.observe(document, {
+      subtree: true, childList: true, characterData: true,
+      attributes: true, attributeFilter: ["href", "class", "style", "hidden"],
+    });
+    window.addEventListener("pageshow", check);
+    window.addEventListener("popstate", check);
+    document.addEventListener("visibilitychange", check);
+    check();
+  });
+  if (receipt) await sendReceipt(receipt);
+}
 async function onReview() {
   await waitFor(() => submitButton(), "Complete and Submit");
   review(state.form, state.weather);
@@ -250,12 +282,7 @@ async function city() {
     );
   }
   if (step() === "/sr-summary" && state.reviewed) {
-    const result = await waitFor(
-      () => cityReceipt(state.previous),
-      "a unique new city case number",
-      60000,
-    );
-    await sendReceipt(result);
+    await captureSummary();
     return;
   }
   if (Date.now() >= state.form.expires * 1000)
@@ -301,10 +328,7 @@ async function city() {
     }
     if (name === "review") await onReview();
   }
-  if (step() === "/sr-summary" && state.reviewed)
-    await sendReceipt(
-      await waitFor(() => cityReceipt(state.previous), "a unique new city case number", 60000),
-    );
+  if (step() === "/sr-summary" && state.reviewed) await captureSummary();
 }
 async function bridge() {
   document.getElementById("helper-setup").hidden = true;
@@ -442,9 +466,16 @@ async function bridge() {
 }
 try {
   retryKnownReceipts().catch(() => {});
+  function retrySavedReceipt() {
+    if (state?.receipt) sendReceipt(state.receipt).catch((e) => message(e.message));
+  }
   window.addEventListener("online", () => {
     retryKnownReceipts().catch(() => {});
-    if (state?.receipt) sendReceipt(state.receipt).catch((e) => message(e.message));
+    retrySavedReceipt();
+  });
+  window.addEventListener("pageshow", retrySavedReceipt);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) retrySavedReceipt();
   });
   if (location.origin === TENANT) {
     window.addEventListener("hashchange", () => {

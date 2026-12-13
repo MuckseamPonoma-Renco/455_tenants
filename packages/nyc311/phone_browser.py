@@ -187,8 +187,16 @@ def accept_summary(session, job, attempt, number, summary_id, now):
     reference = number + "/" + summary_id
     if previous and previous != reference:
         raise ValueError("A different city receipt already requires reconciliation.")
-    if job.state == "submitted" and previous == reference:
-        return "submitted"
+    if job.state == "submitted":
+        if previous == reference or session.scalar(
+            select(ServiceRequestCase.id).where(
+                ServiceRequestCase.filing_job_id == job.job_id,
+                ServiceRequestCase.service_request_number == number,
+                ServiceRequestCase.source == "owner_phone_receipt",
+            )
+        ):
+            return "submitted"
+        raise ValueError("The verified receipt for this complaint differs.")
     if (
         job.state not in ("submitting", "submission_unknown")
         or now > (handoff.deadline(job) or 0) + 7 * 86400

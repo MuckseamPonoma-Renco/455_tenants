@@ -38,6 +38,20 @@ def test_enrolled_phone_icon_recovers_only_actionable_or_reserved_work(client, h
         "Authorization"
     ].removeprefix("Bearer ")
     assert client.get(url, headers=phone).json() == response.json()
+    from packages.db import RawMessage
+    with get_session() as s:
+        source = s.get(RawMessage, json.loads(s.get(FilingJob, job_id).payload_json)["source_evidence"]["message_id"])
+        s.add(RawMessage(message_id="later-unreviewed", sender_hash="resident",
+                         chat_name=source.chat_name, ts_epoch=source.ts_epoch + 1,
+                         text="The button still does nothing.", source=source.source))
+        s.commit()
+    assert client.get(url, headers=phone).json() == {"items": [], "pending_source_reviews": 1}
+    held_view = client.get(f"/operator/311/{job_id}", headers=headers).json()
+    assert held_view["pending_source_review"] and not held_view["can_open"]
+    with get_session() as s:
+        s.delete(s.get(RawMessage, "later-unreviewed"))
+        s.commit()
+    assert client.get(url, headers=phone).json() == response.json()
     with get_session() as s:
         job = s.get(FilingJob, job_id)
         assert job.state == "awaiting_human_verification"
@@ -142,6 +156,11 @@ def test_safari_claim_click_and_delayed_city_receipt(
         == 409
     )
     assert client.get(base, headers=auth).json()["phone_receipt_pending"]
+    monkeypatch.setattr(verification, "lookup_service_request_status", lambda *_, **__: None)
+    competing = client.post(base + "/receipt", headers=auth, json={
+        "number": "311-88888888", "issued_to_me_for_this_report": True,
+    })
+    assert competing.status_code == 409 and "different city receipt" in competing.json()["detail"]
     stamp = datetime.now(ZoneInfo("America/New_York")).strftime("%m/%d/%Y, %I:%M %p")
 
     def lookup(address):
@@ -524,8 +543,9 @@ def test_link_preview_stale_link_and_duplicate_open_do_not_submit(
         )
 
 
+@pytest.mark.parametrize("safari", [False, True])
 def test_phone_owner_fences_worker_and_saves_only_matching_issued_receipt(
-    client, held, monkeypatch
+    client, held, monkeypatch, safari
 ):
     jid, auth, _ = held
     url = f"/operator/311/{jid}"
@@ -535,8 +555,15 @@ def test_phone_owner_fences_worker_and_saves_only_matching_issued_receipt(
         ).status_code
         == 403
     )
-    assert client.post(url + "/phone", headers=auth).json()["owner_filing"]
-    assert client.post(url + "/phone", headers=auth).json()["owner_filing"]
+    from uuid import uuid4
+
+    tab = {"attempt": str(uuid4())}
+    if safari:
+        assert client.post(url + "/safari/start", headers=auth, json=tab).status_code == 200
+        assert client.post(url + "/safari/review-ready", headers=auth, json=tab).status_code == 200
+    else:
+        assert client.post(url + "/phone", headers=auth).json()["owner_filing"]
+        assert client.post(url + "/phone", headers=auth).json()["owner_filing"]
     assert portal_worker.run_portal_filing_once()["job"] is None
     assert client.post(url + "/open", headers=auth).status_code == 409
     receipt = {"number": "311-12345678", "issued_to_me_for_this_report": True}
@@ -576,6 +603,11 @@ def test_phone_owner_fences_worker_and_saves_only_matching_issued_receipt(
         client.post(url + "/receipt", json=receipt, headers=auth).json()["receipt"]
         == receipt["number"]
     )
+    if safari:
+        summary = {**tab, "number": receipt["number"], "summary_id": str(uuid4())}
+        assert client.post(url + "/safari/receipt", headers=auth, json=summary).json()["state"] == "submitted"
+        summary["number"] = "311-88888888"
+        assert client.post(url + "/safari/receipt", headers=auth, json=summary).status_code == 409
     with get_session() as s:
         case = s.query(ServiceRequestCase).one()
         assert s.get(FilingJob, jid).state == "submitted"
@@ -624,3 +656,25 @@ def test_expiration_is_visible_and_an_old_link_never_reopens(client, held):
         )
     assert client.post(f"/operator/311/{jid}/phone", headers=auth).status_code == 409
     assert client.get(f"/operator/311/{jid}", headers=auth).json()["can_open"] is False
+
+
+def test_recent_receipt_uses_city_time_for_automatically_captured_and_recovered_numbers(held):
+    jid, _, _ = held
+    with get_session() as s:
+        job = s.get(FilingJob, jid)
+        job.state = "submitted"
+        def case(job_id, number, filed_at, source):
+            return ServiceRequestCase(filing_job_id=job_id, service_request_number=number,
+                                      submitted_at=filed_at, source=source)
+        s.add(case(jid, "311-11111111", "2026-12-08T18:04:00+00:00", "owner_phone_receipt"))
+        s.flush()
+        assert handoff.last_verified_phone_case(s)["last_verified_case"] == "311-11111111"
+        # Same job can only have one case; an earlier job was recovered second.
+        clone = FilingJob(dedupe_key="older", incident_id=job.incident_id, state="submitted")
+        s.add(clone)
+        s.flush()
+        s.add(case(clone.job_id, "311-22222222", "2026-12-07T16:00:00+00:00", "owner_safari_receipt"))
+        s.flush()
+        assert handoff.last_verified_phone_case(s) == {
+            "last_verified_case": "311-11111111", "last_case_filed_at": "2026-12-08T18:04:00+00:00"
+        }

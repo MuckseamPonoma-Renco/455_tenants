@@ -105,6 +105,8 @@ def _model_error_code(exc: Exception) -> str:
         return "rate_limit"
     if "api_key" in message or "unauthorized" in message or "401" in message:
         return "authentication"
+    if "model_not_found" in message:
+        return "model_unavailable"
     if "timeout" in message:
         return "timeout"
     return "api_error"
@@ -265,7 +267,7 @@ def llm_classify_message(
         return _review_error_choice("disabled")
 
     model = _env("OPENAI_MODEL", _env("LLM_MODEL", "gpt-4.1-mini"))
-    escalate_model = _env("OPENAI_ESCALATE_MODEL", "gpt-5-mini")
+    escalate_model = _env("OPENAI_ESCALATE_MODEL", "gpt-5.4-mini")
     min_conf = _int_env("LLM_MIN_CONFIDENCE", 65)
 
     prompt = _build_prompt(message_text, open_incidents, recent_related, recent_chat)
@@ -310,9 +312,13 @@ def llm_review_decision(
     if not llm_enabled():
         return None
 
-    model = _env("OPENAI_REVIEW_MODEL", _env("OPENAI_ESCALATE_MODEL", "gpt-5-mini"))
+    model = _env("OPENAI_REVIEW_MODEL", _env("OPENAI_ESCALATE_MODEL", "gpt-5.4-mini"))
     min_conf = _int_env("LLM_REVIEW_MIN_CONFIDENCE", _int_env("LLM_MIN_CONFIDENCE", 65))
     prompt = _build_review_prompt(message_text, open_incidents, recent_related, recent_chat, rules_choice, llm_choice)
+    if {"unsupported_named_car", "unstated_car_in_summary"}.intersection(
+        (llm_choice or {}).get("source_validation_errors") or ()
+    ):
+        prompt += "\nThe previous answer named a car without enough evidence. Leave the car unnamed in the asset, title and summary unless the new message explicitly identifies it."
 
     try:
         out = _normalized_output(call_openai_json(prompt, model=model, **_model_options(model)), message_text=message_text, context_rows=[*recent_chat,*recent_related])

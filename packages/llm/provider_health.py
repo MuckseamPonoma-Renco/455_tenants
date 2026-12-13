@@ -14,6 +14,7 @@ def record(code=None):
     now = datetime.now(timezone.utc).isoformat()
     cause = ('credit_exhausted' if code in {'insufficient_quota','credit_balance_exhausted'}
              else 'authentication' if code in {'invalid_api_key','authentication_error'}
+             else 'model_unavailable' if code == 'model_not_found'
              else 'api_error' if code else None)
     payload = {'state':'blocked' if cause else 'ready','has_error':bool(cause),'cause':cause,'checked_at':now}
     try:
